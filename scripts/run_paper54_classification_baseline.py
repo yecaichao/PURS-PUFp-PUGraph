@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 
 from purs.fingerprint.build import build_pufp
+from purs.ml.tables import read_sample_table
 from purs.ml.feature_fusion import (
     build_standard_scalar_feature_table,
     combine_feature_tables,
@@ -57,11 +58,31 @@ def run_model_suite(feature_csv: Path, target_csv: Path, target_column: str, all
 
 
 def build_task_target_csv(input_csv: Path, output_csv: Path, target_column: str, allowed_labels: list[str]) -> Path:
-    df = pd.read_csv(input_csv)
+    df = read_sample_table(input_csv, "sample_id")
+    df[target_column] = df[target_column].str.strip()
     filtered = df[df[target_column].isin(allowed_labels)][["sample_id", "smiles", target_column]].copy()
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     filtered.to_csv(output_csv, index=False)
     return output_csv
+
+
+def select_by_cv(results: dict) -> dict:
+    """Break exact ties by declared feature and model order, never by test metrics."""
+    feature, model, best = max(
+        (
+            (feature, model, record)
+            for feature, models in results.items()
+            for model, record in models.items()
+        ),
+        key=lambda item: item[2]["cv_score"],
+    )
+    return {
+        "feature_set": feature,
+        "model": model,
+        "cv_metric": best["cv_metric"],
+        "cv_score": best["cv_score"],
+        "test_metrics": best["test_metrics"],
+    }
 
 
 def dataframe_to_markdown(df: pd.DataFrame) -> str:
@@ -80,6 +101,7 @@ def write_summary_tables(summary: dict, output_dir: Path) -> dict[str, str]:
     generated = {}
     for task_name, task_block in summary["tasks"].items():
         rows = []
+        selected = task_block["selected_by_cv"]
         for feature_name, feature_block in task_block["results"].items():
             for model_name, model_result in feature_block.items():
                 test_metrics = model_result["test_metrics"]
@@ -90,15 +112,14 @@ def write_summary_tables(summary: dict, output_dir: Path) -> dict[str, str]:
                         "model": model_name,
                         "sample_count": model_result["sample_count"],
                         "feature_count": model_result["feature_count"],
+                        "cv_accuracy": model_result["cv_score"],
+                        "selected_by_cv": (feature_name, model_name) == (selected["feature_set"], selected["model"]),
                         "accuracy": test_metrics["accuracy"],
                         "balanced_accuracy": test_metrics["balanced_accuracy"],
                         "macro_f1": test_metrics["macro_f1"],
                     }
                 )
-        task_df = pd.DataFrame(rows).sort_values(
-            by=["accuracy", "balanced_accuracy", "macro_f1"],
-            ascending=[False, False, False],
-        )
+        task_df = pd.DataFrame(rows).sort_values(by="cv_accuracy", ascending=False, kind="stable")
         csv_path = output_dir / f"{task_name}_model_comparison.csv"
         md_path = output_dir / f"{task_name}_model_comparison.md"
         task_df.to_csv(csv_path, index=False)
@@ -116,6 +137,8 @@ def main(
     cv: int = 3,
     random_state: int = 111,
 ) -> dict:
+    # Validate original IDs before recognition can rename duplicated molecules.
+    source = read_sample_table(input_csv, "sample_id")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     pufp_dir = output_dir / "pufp"
@@ -136,6 +159,7 @@ def main(
         base_feature_csv=pufp_feature_csv,
         extra_feature_tables=[scalar_feature_csv],
         output_csv=pufp_plus_scalars_csv,
+        require_exact_ids=True,
     )
 
     feature_sets = {
@@ -147,6 +171,10 @@ def main(
     selected_tasks = TASK_CONFIGS.keys() if task == "both" else [task]
     summary = {
         "input_csv": str(input_csv),
+        "settings": {
+            "quick": quick, "requested_cv": cv, "random_state": random_state, "test_size": 0.2,
+            "selection": "Highest mean training CV accuracy, ties by declared feature/model order.",
+        },
         "build_result": build_result,
         "feature_sets": {name: str(path) for name, path in feature_sets.items()},
         "tasks": {},
@@ -164,7 +192,8 @@ def main(
         for feature_name, feature_csv in feature_sets.items():
             results[feature_name] = run_model_suite(
                 feature_csv=feature_csv,
-                target_csv=task_target_csv,
+                # Align the full table before applying the task-specific label filter.
+                target_csv=input_csv,
                 target_column=task_cfg["target_column"],
                 allowed_labels=task_cfg["allowed_labels"],
                 quick=quick,
@@ -175,22 +204,20 @@ def main(
             "description": task_cfg["description"],
             "target_csv": str(task_target_csv),
             "allowed_labels": task_cfg["allowed_labels"],
+            "excluded_ids": source.loc[
+                ~source[task_cfg["target_column"]].str.strip().isin(task_cfg["allowed_labels"]), "sample_id"
+            ].tolist(),
             "results": results,
+            "selected_by_cv": select_by_cv(results),
         }
 
     summary["summary_tables"] = write_summary_tables(summary, output_dir)
     summary_path = output_dir / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+    summary_path.write_text(json.dumps(summary, indent=2, default=str, allow_nan=False), encoding="utf-8")
 
     compact = {}
     for task_name, task_block in summary["tasks"].items():
-        compact[task_name] = {
-            feature_name: {
-                model_name: model_result["test_metrics"]["accuracy"]
-                for model_name, model_result in feature_block.items()
-            }
-            for feature_name, feature_block in task_block["results"].items()
-        }
+        compact[task_name] = task_block["selected_by_cv"]
 
     print(f"Summary written to: {summary_path}")
     print(json.dumps(compact, indent=2))

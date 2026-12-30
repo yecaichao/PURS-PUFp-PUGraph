@@ -146,7 +146,7 @@ class WorkflowTests(unittest.TestCase):
                 smiles_column="smiles",
             )
             graph_df = pd.read_csv(result["graph_input_csv"])
-            self.assertEqual(graph_df.columns.tolist(), ["Compound ID", "smiles", "PCE_max"])
+            self.assertEqual(graph_df.columns.tolist(), ["Compound ID", "smiles", "graph_target"])
             self.assertEqual(result["target_column"], "graph_target")
 
     def test_graph_dataset_detects_common_opecm_graph_target(self):
@@ -162,7 +162,7 @@ class WorkflowTests(unittest.TestCase):
             )
             graph_df = pd.read_csv(result["graph_input_csv"])
             self.assertEqual(result["target_column"], "graph_target")
-            self.assertIn("PCE_max", graph_df.columns)
+            self.assertIn("graph_target", graph_df.columns)
 
     def test_standard_scalar_feature_table_builds_expected_columns(self):
         from purs.ml.feature_fusion import build_standard_scalar_feature_table
@@ -323,7 +323,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(train_result["backend"], "pu_gn_exp")
             self.assertEqual(train_result["mode"], "command_only")
             self.assertFalse(train_result["executed"])
-            self.assertIn("polymer_unit.train", " ".join(map(str, train_result["command"])))
+            self.assertIn("purs.graph.pu_gn_exp.polymer_unit.train", train_result["command"])
 
             mpnn_result = train_pugraph(build_result["pu_mpnn_train_yaml"])
             self.assertEqual(mpnn_result["backend"], "pu_mpnn")

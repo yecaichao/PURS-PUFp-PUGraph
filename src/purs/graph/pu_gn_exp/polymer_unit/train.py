@@ -1,498 +1,161 @@
-import tqdm
-import yaml
-import pyaml
-import random
-import textwrap
-import multiprocessing
+"""Train the PU-GN scalar regressor with an explicit, reproducible holdout."""
+
+from __future__ import annotations
+
+import argparse
+from copy import deepcopy
 import json
+import random
 from pathlib import Path
-from datetime import datetime
-from argparse import ArgumentParser
-from sklearn import metrics
+
 import numpy as np
 import pandas as pd
-from munch import AutoMunch
 import torch
-import torch.utils.data
 import torchgraphs as tg
-from tensorboardX import SummaryWriter
+import yaml
 
-try:
-    from torch.utils.data._utils import collate as torch_collate_utils
-    if not hasattr(torch_collate_utils, '_use_shared_memory'):
-        torch_collate_utils._use_shared_memory = False
-except Exception:
-    pass
+from purs.graph.dataset import file_sha256
+from purs.graph.features import EDGE_COLUMNS, FEATURE_SCHEMA
 
-try:
-    from .saver import Saver
-    from .utils import git_info, cuda_info, parse_dotted, update_rec, set_seeds, import_, sort_dict, RunningWeightedAverage
-    from .dataset import SolubilityDataset
-except ImportError:
-    from saver import Saver
-    from utils import git_info, cuda_info, parse_dotted, update_rec, set_seeds, import_, sort_dict, RunningWeightedAverage
-    from dataset import SolubilityDataset
-
-parser = ArgumentParser()
-parser.add_argument('--experiment', nargs='+', required=True)
-parser.add_argument('--model', nargs='+', required=False, default=[])
-parser.add_argument('--optimizer', nargs='+', required=False, default=[])
-parser.add_argument('--session', nargs='+', required=False, default=[])
-
-args = parser.parse_args()
+from .dataset import SolubilityDataset, split_rows
+from .networks import SolubilityGN
+from .saver import Saver
 
 
-def extract_predictions(results):
-    predictions = results.global_features
-    if predictions is None:
-        raise ValueError("Model did not produce global_features required for regression.")
-    return predictions.reshape(-1)
-
-
-def resolve_artifact_dir(experiment):
-    candidates = [
-        experiment.get("output_dir"),
-        experiment.session.checkpoint.get("folder"),
-        experiment.session.log.get("folder"),
-    ]
-    for candidate in candidates:
-        if candidate:
-            path = Path(candidate).expanduser().resolve()
-            path.mkdir(parents=True, exist_ok=True)
-            return path
-    fallback = Path.cwd() / "pu_gn_exp_outputs"
-    fallback.mkdir(parents=True, exist_ok=True)
-    return fallback
-
-
-def save_regression_artifacts(output_dir, experiment, graphs_df):
-    output_dir = Path(output_dir).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    metrics_summary = {
-        "target_mse": experiment.loss_sol,
-        "target_mae": experiment.target_mae,
-        "target_rmse": experiment.target_rmse,
-        "target_r2": experiment.target_r2,
-        "num_validation_graphs": int(len(graphs_df)),
-    }
-    metrics_path = output_dir / "metrics_summary.json"
-    metrics_path.write_text(json.dumps(metrics_summary, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    predictions_df = graphs_df.rename(
-        columns={
-            "Pred": "Predicted_PCE",
-            "Real": "Actual_PCE",
-            "Loss": "Squared_Error",
-        }
-    ).copy()
-    predictions_df["Absolute_Error"] = (predictions_df["Predicted_PCE"] - predictions_df["Actual_PCE"]).abs()
-    predictions_path = output_dir / "val_predictions.csv"
-    predictions_df.to_csv(predictions_path, index=False)
-    return metrics_path, predictions_path
-
-
-# region Collecting phase
-class Experiment(AutoMunch):
-    @property
-    def session(self):
-        return self.sessions[-1]
-
-
-experiment = Experiment()
-
-# Experiment defaults
-experiment.name = 'experiment'
-experiment.tags = []
-experiment.samples = 0
-experiment.model = {'fn': None, 'args': [], 'kwargs': {}}
-experiment.optimizer = {'fn': None, 'args': [], 'kwargs': {}}
-experiment.sessions = []
-
-# Session defaults
-session = AutoMunch()
-session.losses = {'solubility': 0, 'l1': 0}
-session.seed = random.randint(0, 99)
-session.cpus = multiprocessing.cpu_count() - 1
-session.device = 'cuda' if torch.cuda.is_available() else 'cpu'
-session.log = {'when': []}
-session.checkpoint = {'when': []}
-
-# Experiment configuration
-for string in args.experiment:
-    if '=' in string:
-        update = parse_dotted(string)
-    else:
-        with open(string, 'r', encoding='utf-8') as f:
-            update = yaml.safe_load(f)
-    # If the current session is defined inside the experiment update the session instead
-    if 'session' in update:
-        update_rec(session, update.pop('session'))
-    update_rec(experiment, update)
-
-# Model from --model args
-for string in args.model:
-    if '=' in string:
-        update = parse_dotted(string)
-    else:
-        with open(string, 'r', encoding='utf-8') as f:
-            update = yaml.safe_load(f)
-            # If the yaml document contains a single entry with key `model` use that one instead
-            if update.keys() == {'model'}:
-                update = update['model']
-    update_rec(experiment.model, update)
-    del update
-
-# Optimizer from --optimizer args
-for string in args.optimizer:
-    if '=' in string:
-        update = parse_dotted(string)
-    else:
-        with open(string, 'r', encoding='utf-8') as f:
-            update = yaml.safe_load(f)
-            # If the yaml document contains a single entry with key `optimizer` use that one instead
-            if update.keys() == {'optimizer'}:
-                update = update['optimizer']
-    update_rec(experiment.optimizer, update)
-    del update
-
-# Session from --session args
-for string in args.session:
-    if '=' in string:
-        update = parse_dotted(string)
-    else:
-        with open(string, 'r', encoding='utf-8') as f:
-            update = yaml.safe_load(f)
-            # If the yaml document contains a single entry with key `session` use that one instead
-            if update.keys() == {'session'}:
-                update = update['session']
-    update_rec(session, update)
-    del update
-
-# Checks (some missing, others redundant)
-if experiment.name is None or len(experiment.name) == 0:
-    raise ValueError(f'Experiment name is empty: {experiment.name}')
-if experiment.tags is None:
-    raise ValueError('Experiment tags is None')
-if experiment.model.fn is None:
-    raise ValueError('Model constructor function not defined')
-if experiment.optimizer.fn is None:
-    raise ValueError('Optimizer constructor function not defined')
-if session.cpus < 0:
-    raise ValueError(f'Invalid number of cpus: {session.cpus}')
-if any(l < 0 for l in session.losses.values()) or all(l == 0 for l in session.losses.values()):
-    raise ValueError(f'Invalid losses: {session.losses}')
-if len(experiment.sessions) > 0 and ('state_dict' not in experiment.model or 'state_dict' not in experiment.optimizer):
-    raise ValueError(f'Model and optimizer state dicts are required to restore training')
-
-# Experiment computed fields
-experiment.epoch = sum((s.epochs for s in experiment.sessions), 0)
-
-# Session computed fields
-session.status = 'NEW'
-session.datetime_started = None
-session.datetime_completed = None
-git = git_info()
-if git is not None:
-    session.git = git
-if 'cuda' in session.device:
-    session.cuda = cuda_info()
-
-# Resolving paths
-rand_id = ''.join(chr(random.randint(ord('A'), ord('Z'))) for _ in range(6))
-session.data.path = Path(session.data.path.replace('{name}', experiment.name)).expanduser().resolve().as_posix()
-session.log.folder = session.log.folder \
-    .replace('{name}', experiment.name) \
-    .replace('{tags}', '_'.join(experiment.tags)) \
-    .replace('{rand}', rand_id)
-if len(session.checkpoint.when) > 0:
-    if len(session.log.when) > 0:
-        session.log.folder = Path(session.log.folder).expanduser().resolve().as_posix()
-    session.checkpoint.folder = session.checkpoint.folder \
-        .replace('{name}', experiment.name) \
-        .replace('{tags}', '_'.join(experiment.tags)) \
-        .replace('{rand}', rand_id)
-    session.checkpoint.folder = Path(session.checkpoint.folder).expanduser().resolve().as_posix()
-if 'state_dict' in experiment.model:
-    experiment.model.state_dict = Path(experiment.model.state_dict).expanduser().resolve().as_posix()
-if 'state_dict' in experiment.optimizer:
-    experiment.optimizer.state_dict = Path(experiment.optimizer.state_dict).expanduser().resolve().as_posix()
-
-sort_dict(experiment, ['name', 'tags', 'epoch', 'samples', 'model', 'optimizer', 'sessions'])
-sort_dict(session, ['epochs', 'batch_size', 'losses', 'seed', 'cpus', 'device', 'samples', 'status',
-                    'datetime_started', 'datetime_completed', 'data', 'log', 'checkpoint', 'git', 'gpus'])
-experiment.sessions.append(session)
-pyaml.pprint(experiment, sort_dicts=False, width=200)
-del session
-# endregion
-
-# region Building phase
-# Seeds (set them after the random run id is generated)
-set_seeds(experiment.session.seed)
-
-# Model
-model: torch.nn.Module = import_(experiment.model.fn)(*experiment.model.args, **experiment.model.kwargs)
-if 'state_dict' in experiment.model:
-    model.load_state_dict(torch.load(experiment.model.state_dict))
-model.to(experiment.session.device)
-
-# Optimizer
-optimizer: torch.optim.Optimizer = import_(experiment.optimizer.fn)(
-    model.parameters(), *experiment.optimizer.args, **experiment.optimizer.kwargs)
-if 'state_dict' in experiment.optimizer:
-    optimizer.load_state_dict(torch.load(experiment.optimizer.state_dict))
-
-# Logger
-if len(experiment.session.log.when) > 0:
-    logger = SummaryWriter(experiment.session.log.folder)
-    logger.add_text(
-        'Experiment', textwrap.indent(pyaml.dump(experiment, safe=True, sort_dicts=False), '    '), experiment.samples)
-else:
-    logger = None
-
-# Saver
-if len(experiment.session.checkpoint.when) > 0:
-    saver = Saver(experiment.session.checkpoint.folder)
-    if experiment.epoch == 0:
-        saver.save_experiment(experiment, suffix=f'e{experiment.epoch:04d}')
-else:
-    saver = None
-# endregion
-
-# Datasets and dataloaders
-dataset = SolubilityDataset(experiment.session.data.path)
-dataloader_kwargs = dict(
-    num_workers=0,
-    pin_memory='cuda' in experiment.session.device,
-    worker_init_fn=lambda _: np.random.seed(int(torch.initial_seed()) % (2 ** 32 - 1)),
-    batch_size=experiment.session.batch_size,
-    collate_fn=tg.GraphBatch.collate,
-)
-
-dataset_train = torch.utils.data.Subset(
-    dataset, indices=np.arange(0, int(np.floor(experiment.session.data.train * len(dataset)))))
-dataloader_train = torch.utils.data.DataLoader(
-    dataset_train,
-    shuffle=True,
-    **dataloader_kwargs
-)
-
-dataset_val = torch.utils.data.Subset(
-    dataset, indices=np.arange(int(np.floor(experiment.session.data.train * len(dataset))), len(dataset)))
-dataloader_val = torch.utils.data.DataLoader(
-    dataset_val,
-    shuffle=False,
-    **dataloader_kwargs
-)
-del dataset, dataloader_kwargs
-
-# region Training
-# Train and validation loops
-experiment.session.status = 'RUNNING'
-experiment.session.datetime_started = datetime.utcnow()
-
-graphs_df = {k: [] for k in ['Loss', 'Nodes', 'Edges', 'Pred', 'Real']}
-criterion = torch.nn.MSELoss(reduction="none")
-criterion_mean = torch.nn.MSELoss(reduction="mean")
-epoch_bar_postfix = {}
-epoch_bar = tqdm.trange(1, experiment.session.epochs + 1, desc='Epochs', unit='e', leave=True)
-for epoch_idx in epoch_bar:
-    experiment.epoch += 1
-    # region Training loop
-    model.train()
-    torch.set_grad_enabled(True)
-
-    train_bar_postfix = {}
-    loss_sol_avg = RunningWeightedAverage()
-    loss_l1_avg = RunningWeightedAverage()
-    loss_total_avg = RunningWeightedAverage()
-    train_bar = tqdm.tqdm(desc=f'Train {experiment.epoch}', total=len(dataloader_train.dataset), unit='g')
-    for graphs, targets in dataloader_train:
-        graphs = graphs.to(experiment.session.device)
-        targets = targets.to(experiment.session.device, dtype=torch.float32).reshape(-1)
-        results = model(graphs)
-        predictions = extract_predictions(results)
-          
-        loss_total = torch.tensor(0., device=experiment.session.device)
-        
-        if experiment.session.losses.solubility > 0:
-            loss_sol = criterion_mean(predictions, targets)
-            loss_total += experiment.session.losses.solubility * loss_sol
-            loss_sol_avg.add(loss_sol.mean().item(), len(graphs))
-            train_bar_postfix['target'] = f'{loss_sol.item():.5f}'
-             
-            if 'every batch' in experiment.session.log.when:
-                logger.add_scalar('loss/train/target', loss_sol.mean().item(), global_step=experiment.samples)
-
-        if experiment.session.losses.l1 > 0:
-            loss_l1 = sum([p.abs().sum() for p in model.parameters()])
-            loss_total += experiment.session.losses.l1 * loss_l1
-            loss_l1_avg.add(loss_l1.item(), len(graphs))
-            train_bar_postfix['L1'] = f'{loss_l1.item():.5f}'
-            if 'every batch' in experiment.session.log.when:
-                logger.add_scalar('loss/train/l1', loss_l1.item(), global_step=experiment.samples)
-
-        loss_total_avg.add(loss_total.item(), len(graphs))
-        train_bar_postfix['Total'] = f'{loss_total.item():.5f}'
-        if 'every batch' in experiment.session.log.when:
-            logger.add_scalar('loss/train/total', loss_total.item(), global_step=experiment.samples)
-
-        optimizer.zero_grad()
-        loss_total.backward()
-        optimizer.step(closure=None)
-
-        experiment.samples += len(graphs)
-        train_bar.update(len(graphs))
-        train_bar.set_postfix(train_bar_postfix)
-    train_bar.close()
-
-    experiment.loss_sol_train = loss_sol_avg.get()
-    epoch_bar_postfix['Train'] = f'{loss_total_avg.get():.4f}'
-    epoch_bar.set_postfix(epoch_bar_postfix)
-
-    if 'every epoch' in experiment.session.log.when and 'every batch' not in experiment.session.log.when:
-        logger.add_scalar('loss/train/total', loss_total_avg.get(), global_step=experiment.samples)
-        if experiment.session.losses.solubility > 0:
-            logger.add_scalar('loss/train/target', loss_sol_avg.get(), global_step=experiment.samples)
-        if experiment.session.losses.l1 > 0:
-            logger.add_scalar('loss/train/l1', loss_l1_avg.get(), global_step=experiment.samples)
-
-    del train_bar, train_bar_postfix, loss_sol_avg, loss_l1_avg, loss_total_avg
-    # endregion
-
-    # region Validation loop
+def _evaluate(model, dataset, indices, loader, device):
     model.eval()
-    torch.set_grad_enabled(False)
+    predictions = []
+    with torch.no_grad():
+        for graphs, _ in loader:
+            values = model(graphs.to(device)).global_features.reshape(-1)
+            predictions.extend(values.cpu().tolist())
+    if len(predictions) != len(indices) or not np.isfinite(predictions).all():
+        raise ValueError("Non-finite or misaligned validation predictions")
+    target = dataset.schema["target_column"]
+    frame = dataset.df.iloc[indices]
+    actual = frame[target].to_numpy(dtype=np.float64)
+    error = np.asarray(predictions) - actual
+    ids = frame["Compound ID"].tolist()
+    graphs = [dataset.graph_dist[key] for key in ids]
+    rows = pd.DataFrame({
+        "sample_id": ids, "smiles": frame["smiles"].tolist(),
+        "target_column": target, "target_unit": dataset.schema["target_unit"],
+        "actual": actual, "prediction": predictions, "residual": error,
+        "squared_error": error**2, "absolute_error": np.abs(error),
+        "nodes": [g.num_nodes for g in graphs], "directed_edges": [g.num_edges for g in graphs],
+    })
+    tss = np.sum((actual - actual.mean())**2)
+    metrics = {
+        "target_mse": float(np.mean(error**2)),
+        "target_mae": float(np.mean(np.abs(error))),
+        "target_rmse": float(np.sqrt(np.mean(error**2))),
+        "target_r2": float(1 - np.sum(error**2)/tss) if tss > 0 else None,
+    }
+    return rows, metrics
 
-    val_bar_postfix = {}
-    loss_sol_avg = RunningWeightedAverage()
-    loss_total_avg = RunningWeightedAverage()
-    loss_l1 = sum([p.abs().sum() for p in model.parameters()])
-    val_bar_postfix['target'] = ''
-    val_bar_postfix['L1'] = f'{loss_l1.item():.5f}'
 
-    val_bar = tqdm.tqdm(desc=f'Val {experiment.epoch}', total=len(dataloader_val.dataset), unit='g')
-    for batch_idx, (graphs, targets) in enumerate(dataloader_val):
-        graphs = graphs.to(experiment.session.device)
-        targets = targets.to(experiment.session.device, dtype=torch.float32).reshape(-1)
-        results = model(graphs)
-        predictions = extract_predictions(results)
+def train(cfg):
+    cfg = deepcopy(cfg)
+    if cfg.get("feature_schema", FEATURE_SCHEMA) != FEATURE_SCHEMA:
+        raise ValueError("Graph feature schema mismatch")
+    session = cfg["session"]
+    data = session.setdefault("data", {})
+    path = Path(data.get("path") or cfg["data_csv"]).expanduser().resolve()
+    if cfg.get("data_csv") and path != Path(cfg["data_csv"]).expanduser().resolve():
+        raise ValueError("data_csv and session.data.path mismatch")
+    digest = file_sha256(path)
+    if cfg.get("input_sha256", digest) != digest:
+        raise ValueError("Graph input CSV has changed since build. Rebuild the graph configuration.")
+    seed = int(session.get("seed", 111))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    session["seed"] = seed
+    device = torch.device(session.get("device", "cpu"))
+    dataset = SolubilityDataset(path, cfg.get("target_column"), cfg.get("target_unit"),
+                                name_column=cfg.get("name_column"), smiles_column=cfg.get("smiles_column"))
+    cfg.update(dataset.schema, input_sha256=digest, feature_schema=FEATURE_SCHEMA)
+    fraction = float(data.get("train", 0.7))
+    if not np.isclose(fraction + float(data.get("val", 1-fraction)), 1):
+        raise ValueError("Training and validation fractions must sum to 1")
+    split_csv = cfg.get("split_csv") or data.get("split_csv")
+    groups, splits = split_rows(dataset.df, seed, fraction, split_csv)
+    epochs, batch = int(session["epochs"]), int(session["batch_size"])
+    if min(epochs, batch) < 1:
+        raise ValueError("epochs and batch_size must be positive")
+    loaders = {
+        key: torch.utils.data.DataLoader(
+            torch.utils.data.Subset(dataset, groups[key]), batch_size=batch, shuffle=key == "train",
+            generator=torch.Generator().manual_seed(seed), collate_fn=tg.GraphBatch.collate,
+        ) for key in ("train", "val")
+    }
+    if cfg["model"]["fn"] not in {"polymer_unit.networks.SolubilityGN", SolubilityGN.__module__ + ".SolubilityGN"}:
+        raise ValueError("Expected SolubilityGN model")
+    if cfg["optimizer"]["fn"] != "torch.optim.Adam":
+        raise ValueError("Expected torch.optim.Adam optimizer")
+    if cfg["model"].get("state_dict") or cfg["optimizer"].get("state_dict"):
+        raise ValueError("Training requires a fresh config. For inference use predict_pugraph.")
+    model = SolubilityGN(**cfg["model"]["kwargs"]).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), **cfg["optimizer"].get("kwargs", {}))
+    losses = session.get("losses", {})
+    mse_weight = float(losses.get("solubility", 1))
+    l1 = float(losses.get("l1", 0))
+    if mse_weight <= 0 or l1 < 0:
+        raise ValueError("MSE weight must be positive and L1 weight nonnegative")
+    output_dir = Path(cfg["output_dir"]).expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    split_path = output_dir / "split_ids.csv"
+    if split_csv and Path(split_csv).expanduser().resolve() == split_path:
+        raise ValueError("Choose an output directory distinct from the supplied split")
+    splits.to_csv(split_path, index=False)
+    cfg.update(split_ids_csv=str(split_path), split_ids_sha256=file_sha256(split_path))
+    saver = Saver(output_dir)
+    history = []
+    for epoch in range(1, epochs+1):
+        model.train()
+        total_squared_error = 0.
+        for graphs, targets in loaders["train"]:
+            optimizer.zero_grad()
+            predictions = model(graphs.to(device)).global_features.reshape(-1)
+            mse = torch.nn.functional.mse_loss(predictions, targets.to(device))
+            loss = mse_weight * mse
+            if l1:
+                loss = loss + l1 * sum(p.abs().sum() for p in model.parameters())
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"Non-finite training loss at epoch {epoch}")
+            loss.backward()
+            optimizer.step()
+            total_squared_error += float(mse.detach()) * len(targets)
+        rows, summary = _evaluate(model, dataset, groups["val"], loaders["val"], device)
+        history.append({"epoch": epoch, "train_mse": total_squared_error / len(groups["train"]),
+                        "val_mse": summary["target_mse"]})
+        if epoch == epochs or "every epoch" in session.get("checkpoint", {}).get("when", []):
+            cfg["epoch"] = epoch
+            saver.save(model, cfg, optimizer, suffix=f"e{epoch:04d}")
+    summary.update(
+        target_column=dataset.schema["target_column"], target_unit=dataset.schema["target_unit"],
+        seed=seed, epochs=epochs, input_sha256=digest, split_ids_sha256=cfg["split_ids_sha256"],
+        split_method="external" if split_csv else "seeded_random", feature_schema=FEATURE_SCHEMA,
+        edge_columns=EDGE_COLUMNS, num_train_graphs=len(groups["train"]),
+        num_validation_graphs=len(groups["val"]), num_reserved_test_graphs=len(groups["test"]),
+    )
+    pd.DataFrame(history).to_csv(output_dir / "training_history.csv", index=False)
+    rows.to_csv(output_dir / "val_predictions.csv", index=False)
+    (output_dir / "metrics_summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+    print("Target MSE:", summary["target_mse"])
+    print("Target MAE:", summary["target_mae"])
+    print("Target RMSE:", summary["target_rmse"])
+    print("Target R2:", summary["target_r2"])
+    return summary
 
-        loss_total = torch.tensor(0., device=experiment.session.device)
 
-        if experiment.session.losses.solubility > 0:
-            loss_sol = criterion_mean(predictions, targets)
-            loss_total += experiment.session.losses.solubility * loss_sol
-            loss_sol_avg.add(loss_sol.item(), len(graphs))
-            val_bar_postfix['target'] = f'{loss_sol.item():.5f}'
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--experiment", type=Path, required=True)
+    args = parser.parse_args(argv)
+    train(yaml.safe_load(args.experiment.read_text(encoding="utf-8")))
 
-        if experiment.session.losses.l1 > 0:
-            loss_total += experiment.session.losses.l1 * loss_l1
 
-        val_bar_postfix['Total'] = f'{loss_total.item():.5f}'
-        loss_total_avg.add(loss_total.item(), len(graphs))
-
-        # region Last epoch
-        
-        if epoch_idx == experiment.session.epochs:
-            loss_sol_by_graph = criterion(predictions, targets)
-            graphs_df['Loss'].append(loss_sol_by_graph.cpu())
-            graphs_df['Nodes'].append(graphs.num_nodes_by_graph.cpu())
-            graphs_df['Edges'].append(graphs.num_edges_by_graph.cpu())
-            graphs_df['Pred'].append(predictions.cpu())
-            graphs_df['Real'].append(targets.cpu())
-        # endregion              
-        val_bar.update(len(graphs))
-        val_bar.set_postfix(val_bar_postfix)
-    val_bar.close()
-    experiment.loss_sol_val = loss_sol_avg.get()
-    epoch_bar_postfix['Val'] = f'{loss_total_avg.get():.4f}'
-    epoch_bar.set_postfix(epoch_bar_postfix)
-    if logger is not None and (
-            'every batch' in experiment.session.log.when or
-            'every epoch' in experiment.session.log.when or
-            'last epoch' in experiment.session.checkpoint.when and epoch_idx == experiment.session.epochs
-    ):
-        logger.add_scalar('loss/val/total', loss_total_avg.get(), global_step=experiment.samples)
-        if experiment.session.losses.solubility > 0:
-            logger.add_scalar('loss/val/target', loss_sol_avg.get(), global_step=experiment.samples)
-        if experiment.session.losses.l1 > 0:
-            logger.add_scalar('loss/val/l1', loss_l1.item(), global_step=experiment.samples)
-
-    del val_bar, val_bar_postfix, loss_sol_avg, loss_l1, loss_total_avg, batch_idx
-    # endregion
-
-    # Saving
-    if epoch_idx == experiment.session.epochs:
-        experiment.session.status = 'DONE'
-        experiment.session.datetime_completed = datetime.utcnow()
-    if (
-            'every batch' in experiment.session.checkpoint.when or
-            'every epoch' in experiment.session.checkpoint.when or
-            'last epoch' in experiment.session.checkpoint.when and epoch_idx == experiment.session.epochs
-    ):
-        saver.save(model, experiment, optimizer, suffix=f'e{experiment.epoch:04d}')
-epoch_bar.close()
-print()
-del epoch_bar, epoch_bar_postfix, epoch_idx
-# endregion
-
-# region Final report
-pd.options.display.precision = 2
-pd.options.display.max_columns = 999
-pd.options.display.expand_frame_repr = False
-
-graphs_df = pd.DataFrame({k: np.concatenate(v) for k, v in graphs_df.items()}).rename_axis('GraphId').reset_index()
-experiment.loss_sol = float(graphs_df.Loss.mean())
-experiment.target_mae = float(metrics.mean_absolute_error(graphs_df.Real, graphs_df.Pred))
-experiment.target_rmse = float(np.sqrt(metrics.mean_squared_error(graphs_df.Real, graphs_df.Pred)))
-experiment.target_r2 = float("nan")
-if len(graphs_df) > 1:
-    experiment.target_r2 = float(metrics.r2_score(graphs_df.Real, graphs_df.Pred))
-artifact_dir = resolve_artifact_dir(experiment)
-metrics_path, predictions_path = save_regression_artifacts(artifact_dir, experiment, graphs_df)
-print('Target MSE:', experiment.loss_sol)
-print('Target MAE:', experiment.target_mae)
-print('Target RMSE:', experiment.target_rmse)
-print('Target R2:', experiment.target_r2)
-print('Metrics summary:', metrics_path.as_posix())
-print('Validation predictions:', predictions_path.as_posix())
-
-# Split the results in ranges based on the number of nodes and compute the average loss per range
-df_losses_by_node_range = graphs_df \
-    .groupby(graphs_df.Nodes // 10) \
-    .agg({'Nodes': ['min', 'max'], 'GraphId': 'count', 'Loss': 'mean'}) \
-    .rename_axis(index='NodeRange') \
-    .rename(lambda node_group_min: f'[{node_group_min * 10}, {node_group_min * 10 + 10})', axis='index') \
-    .rename(str.capitalize, axis='columns', level=1)
-
-# Split the results in ranges based on the number of nodes and keep the N worst predictions w.r.t. graph-wise loss
-df_worst_solubility_loss_by_node_range = graphs_df \
-    .groupby(graphs_df.Nodes // 10) \
-    .apply(lambda df_gr: df_gr.nlargest(5, 'Loss').set_index('GraphId')) \
-    .rename_axis(index={'Nodes': 'NodeRange'}) \
-    .rename(lambda node_group_min: f'[{node_group_min * 10}, {node_group_min * 10 + 10})', axis='index', level=0)
-
-print(f"""
-Losses by range:
-{df_losses_by_node_range}\n
-Worst Target predictions:
-{df_worst_solubility_loss_by_node_range}
-""")
-
-if logger is not None:
-    logger.add_text(
-        'Losses by range',
-        textwrap.indent(df_losses_by_node_range.to_string(), '    '),
-        global_step=experiment.samples)
-    logger.add_text(
-        'Worst target predictions',
-        textwrap.indent(df_worst_solubility_loss_by_node_range.to_string(), '    '),
-        global_step=experiment.samples)
-del graphs_df, df_losses_by_node_range, df_worst_solubility_loss_by_node_range
-# endregion
-
-# region Cleanup
-if logger is not None:
-    logger.close()
-# endregion
+if __name__ == "__main__":
+    main()

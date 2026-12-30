@@ -1,165 +1,67 @@
-import tqdm
-import yaml
-import pyaml
-import multiprocessing
+"""Predict one property on a labeled or unlabeled CSV with the saved PU-GN."""
+
+from __future__ import annotations
+
+import argparse
 from pathlib import Path
-from argparse import ArgumentParser
 
 import numpy as np
-import pandas as pd
-from munch import AutoMunch, Munch
-
 import torch
-import torch.utils.data
-import torch.nn.functional as F
 import torchgraphs as tg
+import yaml
 
-try:
-    from torch.utils.data._utils import collate as torch_collate_utils
-    if not hasattr(torch_collate_utils, '_use_shared_memory'):
-        torch_collate_utils._use_shared_memory = False
-except Exception:
-    pass
-
-try:
-    from .utils import parse_dotted, update_rec, import_
-    from .dataset import SolubilityDataset
-except ImportError:
-    from utils import parse_dotted, update_rec, import_
-    from dataset import SolubilityDataset
-
-parser = ArgumentParser()
-parser.add_argument('--model', nargs='+', required=True)
-parser.add_argument('--data', nargs='+', required=True, default=[])
-parser.add_argument('--options', nargs='+', required=False, default=[])
-parser.add_argument('--output', type=str, required=True)
-
-args = parser.parse_args()
+from purs.graph.dataset import file_sha256
+from purs.graph.features import FEATURE_SCHEMA
+from .dataset import SolubilityDataset
+from .networks import SolubilityGN
 
 
-def extract_predictions(results):
-    predictions = results.global_features
-    if predictions is None:
-        raise ValueError("Model did not produce global_features required for regression prediction.")
-    return predictions.reshape(-1).detach().cpu().numpy()
+def predict(experiment_path, input_csv, output_dir, name_column=None, smiles_column=None):
+    experiment = Path(experiment_path).expanduser().resolve()
+    cfg = yaml.safe_load(experiment.read_text(encoding="utf-8"))
+    if cfg.get("feature_schema") != FEATURE_SCHEMA or not cfg.get("target_column"):
+        raise ValueError("Expected a trained PU-GN experiment with a matching graph schema and target")
+    # A copied experiment directory remains usable after the original run is removed.
+    checkpoint = Path(cfg["model"]["state_dict"])
+    candidates = (experiment.parent / "checkpoints" / checkpoint.name, experiment.parent / checkpoint.name,
+                  experiment.parent / "model.latest.pt", checkpoint)
+    weights = next((p for p in candidates if p.is_file() and file_sha256(p) == cfg["model"]["sha256"]), None)
+    if weights is None:
+        raise ValueError("Model checkpoint is missing or its SHA-256 does not match the experiment")
+    model = SolubilityGN(**cfg["model"]["kwargs"])
+    model.load_state_dict(torch.load(weights, weights_only=True, map_location="cpu"))
+    model.eval()
+    dataset = SolubilityDataset(input_csv, labeled=False, name_column=name_column, smiles_column=smiles_column)
+    loader = torch.utils.data.DataLoader(dataset, shuffle=False, batch_size=cfg["session"]["batch_size"],
+                                         collate_fn=tg.GraphBatch.collate)
+    predictions = []
+    with torch.no_grad():
+        for graphs in loader:
+            predictions.extend(model(graphs).global_features.reshape(-1).tolist())
+    if len(predictions) != len(dataset) or not np.isfinite(predictions).all():
+        raise ValueError("Non-finite or misaligned predictions")
+    table = dataset.df.rename(columns={"Compound ID": "sample_id"})
+    table["target_column"] = cfg["target_column"]
+    table["target_unit"] = cfg.get("target_unit")
+    table["prediction"] = predictions
+    dest = Path(output_dir).expanduser().resolve() / "predictions.csv"
+    if dest == dataset.path:
+        raise ValueError("Predictions would overwrite the input CSV")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    table.to_csv(dest, index=False)
+    return {"predictions_csv": dest, "sample_count": len(dataset),
+            "target_column": cfg["target_column"], "target_unit": cfg.get("target_unit")}
 
 
-# region Collecting phase
-
-# Defaults
-model = Munch(fn=None, args=[], kwargs={}, state_dict=None)
-data = []
-options = AutoMunch()
-options.cpus = multiprocessing.cpu_count() - 1
-options.device = 'cuda' if torch.cuda.is_available() else 'cpu'
-options.output = args.output
-
-# Model from --model args
-for string in args.model:
-    if '=' in string:
-        update = parse_dotted(string)
-    else:
-        with open(string, 'r', encoding='utf-8') as f:
-            update = yaml.safe_load(f)
-            # If the yaml file contains an entry with key `model` use that one instead
-            if 'model' in update.keys():
-                update = update['model']
-    update_rec(model, update)
-
-# Data from --data args
-for path in args.data:
-    path = Path(path).expanduser().resolve()
-    if path.is_dir():
-        data.extend(list(path.glob('*.pt')) + list(path.glob('*.csv')))
-    elif path.is_file() and path.suffix in {'.pt', '.csv'}:
-        data.append(path)
-    else:
-        raise ValueError(f'Invalid data: {path}')
-
-# Options from --options args
-for string in args.options:
-    if '=' in string:
-        update = parse_dotted(string)
-    else:
-        with open(string, 'r', encoding='utf-8') as f:
-            update = yaml.safe_load(f)
-    update_rec(options, update)
-
-# Resolving paths
-model.state_dict = Path(model.state_dict).expanduser().resolve()
-options.output = Path(options.output).expanduser().resolve()
-
-# Checks (some missing, others redundant)
-if model.fn is None:
-    raise ValueError('Model constructor function not defined')
-if model.state_dict is None:
-    raise ValueError(f'Model state dict is required to predict')
-if len(data) == 0:
-    raise ValueError(f'No data to predict')
-if options.cpus < 0:
-    raise ValueError(f'Invalid number of cpus: {options.cpus}')
-if options.output.exists() and not options.output.is_dir():
-    raise ValueError(f'Invalid output path {options.output}')
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", dest="experiment_path", required=True)
+    parser.add_argument("--data", dest="input_csv", required=True)
+    parser.add_argument("--output", dest="output_dir", required=True)
+    parser.add_argument("--name-column")
+    parser.add_argument("--smiles-column")
+    print(predict(**vars(parser.parse_args(argv)))["predictions_csv"])
 
 
-pyaml.pprint({'model': model, 'options': options, 'data': data}, sort_dicts=False, width=200)
-# endregion
-
-# region Building phase
-# Model
-net: torch.nn.Module = import_(model.fn)(*model.args, **model.kwargs)
-net.load_state_dict(torch.load(model.state_dict))
-net.to(options.device)
-
-# Output folder
-options.output.mkdir(parents=True, exist_ok=True)
-# endregion
-
-# region Training
-# Dataset and dataloader
-if data[0].suffix == '.csv':
-    dataset_predict = SolubilityDataset(data[0])
-    source_df = dataset_predict.df.reset_index(drop=True).copy()
-else:
-    dataset_predict = torch.load(data[0], map_location='cpu')
-    source_df = None
-dataloader_predict = torch.utils.data.DataLoader(
-    dataset_predict,
-    shuffle=False,
-    num_workers=0,
-    pin_memory='cuda' in options.device,
-    worker_init_fn=lambda _: np.random.seed(int(torch.initial_seed()) % (2 ** 32 - 1)),
-    batch_size=options.batch_size,
-    collate_fn=tg.GraphBatch.collate,
-)
-
-# region Predict
-net.eval()
-torch.set_grad_enabled(False)
-i = 0
-csv_rows = []
-with tqdm.tqdm(desc='Predict', total=len(dataloader_predict.dataset), unit='g') as bar:
-    for graphs, *_ in dataloader_predict:
-        graphs = graphs.to(options.device)
-
-        results = net(graphs)
-        batch_predictions = extract_predictions(results)
-
-        for result in results:
-            torch.save(result.cpu(), options.output / f'output_{i:06d}.pt')
-            i += 1
-
-        if source_df is not None:
-            batch_size = len(batch_predictions)
-            batch_slice = source_df.iloc[i - batch_size:i].copy()
-            batch_slice["Predicted_PCE"] = batch_predictions
-            if "PCE_max" in batch_slice.columns:
-                batch_slice["Residual"] = batch_slice["Predicted_PCE"] - batch_slice["PCE_max"]
-            csv_rows.append(batch_slice)
-
-        bar.update(graphs.num_graphs)
-# endregion
-
-if csv_rows:
-    prediction_df = pd.concat(csv_rows, ignore_index=True)
-    prediction_df.to_csv(options.output / "predictions.csv", index=False)
+if __name__ == "__main__":
+    main()

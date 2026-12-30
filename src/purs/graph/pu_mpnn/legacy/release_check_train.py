@@ -21,13 +21,15 @@ def main():
     DE = np.asarray(DE.todense(), dtype=np.float32)
     DP = np.expand_dims(np.asarray(DP, dtype=np.float32), 3)
 
-    scaler = StandardScaler()
-    DY = scaler.fit_transform(DY).astype(np.float32)
+    if DY is None or not np.isfinite(DY).all():
+        raise ValueError("Legacy training requires finite labels")
 
     if len(DY) < 4:
         raise ValueError(f"Need at least 4 samples for the release check, got {len(DY)}")
 
     split = max(2, len(DY) - 2)
+    scaler = StandardScaler().fit(DY[:split])
+    DY = scaler.transform(DY).astype(np.float32)
     DV_trn = DV[:split]
     DE_trn = DE[:split]
     DP_trn = DP[:split]
@@ -62,7 +64,7 @@ def main():
         mae = model.test_mae(DV_val, DE_val, DP_val, DY_val, 1)
 
     print("saved", save_path.as_posix())
-    print("val_mae", mae)
+    print("val_mae_standardized", mae)
 
 
 if __name__ == "__main__":

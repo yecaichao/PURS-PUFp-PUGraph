@@ -1,7 +1,11 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-# In[ ]:
+"""Historical helper API. Production uses get_bracket_index and pairing here.
+
+Use purs.core.units.decompose for complete recognition and atom mapping.
+The remaining low-level text helpers are maintained for old notebooks only.
+"""
 
 
 import numpy as np
@@ -9,7 +13,7 @@ import pandas as pd
 import csv, os
 from collections import Counter
 from rdkit import Chem
-from rdkit import RDLogger
+from rdkit import RDLogger, rdBase
 from rdkit.Chem import AllChem
 #from rdkit.Chem.Draw import IPythonConsole 
 from rdkit.Chem.Draw.MolDrawing import MolDrawing, DrawingOptions 
@@ -20,13 +24,10 @@ from rdkit.Chem import Draw
 
 
 def safe_mol_from_smiles(smiles):
-    RDLogger.DisableLog('rdApp.error')
-    RDLogger.DisableLog('rdApp.warning')
-    try:
-        return Chem.MolFromSmiles(smiles)
-    finally:
-        RDLogger.EnableLog('rdApp.error')
-        RDLogger.EnableLog('rdApp.warning')
+    with rdBase.BlockLogs():
+        params = Chem.SmilesParserParams()
+        params.parseName = False
+        return Chem.MolFromSmiles(smiles, params)
 
 
 # In[ ]:
@@ -257,19 +258,14 @@ def found_independent_ring_in_same_str2(string_list):
 
 
 def make_smi(smi):
-    
-    if len(smi)>1:
-        if smi[0]=="(" and smi[-1]==")":
-            smi=smi[1:-1]
-    if "/" in smi:
-        smi=smi.replace('/','')
-    if "\\" in smi:
-        smi=smi.replace('\\','')
-    if "-" in smi:
-        smi=smi.replace('-','')
-    if smi[0]=="=":
-        smi=smi[1:]
-    return(smi)
+    """Strip the outside of a detached branch only. Keep signs and direction."""
+    if smi.startswith("(") and smi.endswith(")"):
+        smi = smi[1:-1]
+    if smi.startswith(("-", "=")):
+        smi = smi[1:]
+    if not smi:
+        raise ValueError("Empty PU candidate")
+    return smi
 
 
 # In[ ]:
@@ -512,26 +508,15 @@ def pairing(smiles,index_list,l_list,r_list):
 # In[ ]:
 
 
-def make_con(index_data,index_cp,br):
-    index_data2={}
-    error=[]
-    error_k=[]
-    for k,v in index_data.items():
-        mol=safe_mol_from_smiles(v[1])
-        if mol:
-            smi = Chem.MolToSmiles(mol)
-            index_data2[k]=[v[0],smi]
-        if not mol:
-            error.append(v[0])
-            error_k.append(k)
-    for i in error:
-        if i in index_cp:
-            index_cp.remove(i)
-    for i in error_k:
-        if i in br:
-            del br[i]
-    return(index_data2,index_cp,br)
-   
+def make_con(index_data, index_cp, br):
+    """Canonicalize all candidates or fail, leaving the source maps intact."""
+    canonical = {}
+    for key, (location, smiles) in index_data.items():
+        mol = safe_mol_from_smiles(smiles)
+        if mol is None or not mol.GetNumAtoms():
+            raise ValueError(f"Rejected PU at {key}: {smiles!r}. Use decompose on the parent.")
+        canonical[key] = [location, Chem.MolToSmiles(mol)]
+    return canonical, index_cp, br
 
 
 # In[ ]:
@@ -916,47 +901,26 @@ def delete_free_radical_in_index_data(index_data):
 
 
 def bratch_in_string(s):
-    num_list=['0','1','2','3','4','5','6','7','8','9','%']
-    br_list=[]
-    
-    index1=0
-    bratch=""
-    i=0
-    while i < len(s):
-        n=s[i]
-        if n in num_list:
-            bratch=s[0:i]
-            break
-        i=i+1
-    
-    
-    if len(bratch)>=6:
-        if "[C]" not in bratch:
-            s1=s[i-1:]
-            br_list.append(bratch)
-        else:
-            s1=s
-    else:
-        s1=s
-   
-    j=len(s1)-1
-    bratch2=''
-    while j>0:
-        k=s1[j]
-        if k in num_list:
-            bratch2=s1[j+1:]
-            break
-        j=j-1
-    if len(bratch2)>=6:
-        if "[C]" not in bratch2:
-            s2=s1[:j+1]
-            br_list.append(bratch2)
-        else:
-            s2=s1
-    else:
-        s2=s1
-    return(s2,br_list)
-    
+    # For old text-only calls, retain complete bracket atoms and never repeat
+    # the ring atom at the end of a detached chain. Invalid branch cuts need
+    # the parent's bond graph; keep these on the parent in this helper.
+    from .units import _tokens
+    positions, rings = _tokens(s)
+    if not rings:
+        return s, []
+    first, last = rings[0][0], rings[-1][1]
+    head = max((i for i in positions if i < first), default=0)
+    branches = []
+    start, end = 0, len(s)
+    if first >= 6 and head and '[C]' not in s[:first]:
+        if safe_mol_from_smiles(s[:head]) and safe_mol_from_smiles(s[head:]):
+            start = head
+            branches.append(s[:head])
+    if len(s)-last >= 6 and '[C]' not in s[last:]:
+        if safe_mol_from_smiles(s[last:]) and safe_mol_from_smiles(s[start:last]):
+            end = last
+            branches.append(s[last:])
+    return s[start:end], branches
 
 
 # In[ ]:

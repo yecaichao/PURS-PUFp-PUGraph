@@ -1,18 +1,10 @@
 import argparse
 import numpy as np
-from sklearn.model_selection import GridSearchCV
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVR
 
-from .common import (
-    load_feature_target,
-    plot_predictions,
-    print_metrics,
-    regression_metrics,
-    resolve_cv,
-    split_dataset,
-)
+from .common import run_regression
 
 
 def run_svm(
@@ -26,16 +18,8 @@ def run_svm(
     n_jobs=-1,
     output_plot=None,
     quick=False,
+    target_label=None,
 ):
-    X, y, ids, feature_names = load_feature_target(feature_csv, target_csv, id_column, target_column)
-    print("Feature columns:", len(feature_names))
-    print("Matched samples:", len(y))
-
-    X_train, X_test, y_train, y_test = split_dataset(X, y, test_size=test_size, random_state=random_state)
-    print("Train size:", len(X_train))
-    print("Test size:", len(X_test))
-    effective_cv = resolve_cv(cv, len(X_train))
-
     pipe_svr = make_pipeline(StandardScaler(), SVR(kernel="rbf"))
 
     if quick:
@@ -49,32 +33,11 @@ def run_svm(
             "svr__gamma": np.logspace(-10, 3, 5),
         }]
 
-    gs = GridSearchCV(
-        estimator=pipe_svr,
-        param_grid=tuned_parameters,
-        cv=effective_cv,
-        n_jobs=n_jobs,
-        scoring="neg_mean_absolute_error",
+    return run_regression(
+        pipe_svr, tuned_parameters, "SVR",
+        feature_csv, target_csv, id_column, target_column, test_size, random_state,
+        cv, n_jobs, output_plot, target_label,
     )
-    gs = gs.fit(X_train, y_train)
-    print("Best params:", gs.best_params_)
-
-    y_pred_train = gs.predict(X_train)
-    y_pred_test = gs.predict(X_test)
-
-    train_metrics = regression_metrics(y_train, y_pred_train)
-    test_metrics = regression_metrics(y_test, y_pred_test)
-    print_metrics("Train", train_metrics)
-    print_metrics("Test", test_metrics)
-
-    plot_predictions(y_train, y_pred_train, y_test, y_pred_test, "SVR predicted PCE%", output_plot)
-    return {
-        "feature_count": len(feature_names),
-        "sample_count": len(y),
-        "best_params": gs.best_params_,
-        "train_metrics": train_metrics,
-        "test_metrics": test_metrics,
-    }
 
 
 def main(**kwargs):
@@ -92,6 +55,7 @@ if __name__ == "__main__":
     parser.add_argument("--cv", type=int, default=5)
     parser.add_argument("--n-jobs", type=int, default=-1)
     parser.add_argument("--output-plot", default=None)
+    parser.add_argument("--target-label", default=None, help="Target name and units for both axes.")
     parser.add_argument("--quick", action="store_true")
     args = parser.parse_args()
     main(
@@ -104,5 +68,6 @@ if __name__ == "__main__":
         cv=args.cv,
         n_jobs=args.n_jobs,
         output_plot=args.output_plot,
+        target_label=args.target_label,
         quick=args.quick,
     )

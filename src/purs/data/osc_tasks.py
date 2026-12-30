@@ -33,21 +33,21 @@ def clean_numeric_series(series: pd.Series) -> pd.Series:
 
 def _safe_is_valid_smiles(smiles: str) -> bool:
     try:
-        from rdkit import Chem
-        from rdkit import RDLogger
+        from rdkit import Chem, rdBase
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError(
             "RDKit is required to compute expected_valid in the OSC parent table."
         ) from exc
 
-    RDLogger.DisableLog("rdApp.error")
-    RDLogger.DisableLog("rdApp.warning")
-    try:
-        normalized = str(smiles).replace("/", "").replace("\\", "")
-        return Chem.MolFromSmiles(normalized) is not None
-    finally:
-        RDLogger.EnableLog("rdApp.error")
-        RDLogger.EnableLog("rdApp.warning")
+    from purs.core.smiles import normalize_smiles_text
+
+    if not isinstance(smiles, str) or not smiles.strip():
+        return False
+    params = Chem.SmilesParserParams()
+    params.parseName = False
+    with rdBase.BlockLogs():
+        mol = Chem.MolFromSmiles(normalize_smiles_text(smiles), params)
+    return mol is not None and mol.GetNumAtoms() > 0
 
 
 def dominant_carrier_label(ue: float | None, uh: float | None) -> str:

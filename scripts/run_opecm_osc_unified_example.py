@@ -34,8 +34,8 @@ def prepare_inputs(output_dir: Path) -> dict[str, Path]:
     ml_input = standard_df[["sample_id", "smiles"]].copy()
     ml_target = standard_df[["sample_id", "max_mobility"]].rename(columns={"max_mobility": "target"})
 
-    graph_ue = standard_df[["sample_id", "smiles", "ue"]].rename(columns={"ue": "graph_target"})
-    graph_uh = standard_df[["sample_id", "smiles", "uh"]].rename(columns={"uh": "graph_target"})
+    graph_ue = standard_df[["sample_id", "smiles", "ue"]]
+    graph_uh = standard_df[["sample_id", "smiles", "uh"]]
 
     return {
         "standard_sample_table": STANDARD_SAMPLE_TABLE,
@@ -52,6 +52,7 @@ def run_ml_suite(feature_csv: Path, target_csv: Path) -> dict:
         "target_csv": target_csv,
         "id_column": "sample_id",
         "target_column": "target",
+        "target_label": "Maximum mobility (cm² V⁻¹ s⁻¹)",
         "cv": 3,
         "quick": True,
     }
@@ -72,7 +73,9 @@ def run_paper54_classification_suite(input_csv: Path, output_dir: Path) -> dict:
         "--output-dir",
         str(output_dir),
     ]
-    completed = subprocess.run(command, capture_output=True, text=True, check=True)
+    completed = subprocess.run(command, capture_output=True, text=True)
+    if completed.returncode:
+        raise RuntimeError(completed.stderr or completed.stdout)
     summary_path = output_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     return {
@@ -110,7 +113,7 @@ def maybe_execute_graph_configs(build_result: dict, execute_graphs: bool) -> dic
     return results
 
 
-def main(output_dir: Path, execute_graphs: bool = False) -> dict:
+def main(output_dir: Path, execute_graphs: bool = False, ml_only: bool = False) -> dict:
     output_dir.mkdir(parents=True, exist_ok=True)
     inputs = prepare_inputs(output_dir)
     classification_results = run_paper54_classification_suite(
@@ -122,28 +125,37 @@ def main(output_dir: Path, execute_graphs: bool = False) -> dict:
         input_csv=inputs["ml_input_csv"],
         name_column="sample_id",
         smiles_column="smiles",
-        output_dir=output_dir / "pufp",
+        output_dir=output_dir / "pufp", strict=True,
     )
     ml_results = run_ml_suite(Path(fingerprint_result["output_dir"]) / "number.csv", inputs["ml_target_csv"])
-
-    graph_ue_result = build_pugraph(
-        input_csv=inputs["graph_ue_csv"],
-        name_column="sample_id",
-        smiles_column="smiles",
-        output_dir=output_dir / "graph_ue",
-    )
-    graph_uh_result = build_pugraph(
-        input_csv=inputs["graph_uh_csv"],
-        name_column="sample_id",
-        smiles_column="smiles",
-        output_dir=output_dir / "graph_uh",
-    )
 
     summary = {
         "inputs": {key: str(value) for key, value in inputs.items()},
         "paper54_classification": classification_results,
         "fingerprint": fingerprint_result,
         "ml": ml_results,
+    }
+    # Keep a separate result for the supervised baselines and their precise splits.
+    (output_dir / "ml_summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+    if ml_only:
+        print(f"ML summary written to {output_dir / 'ml_summary.json'}")
+        return summary
+    graph_ue_result = build_pugraph(
+        input_csv=inputs["graph_ue_csv"],
+        name_column="sample_id",
+        smiles_column="smiles",
+        output_dir=output_dir / "graph_ue",
+        target_column="ue", target_unit="cm² V⁻¹ s⁻¹", strict=True,
+    )
+    graph_uh_result = build_pugraph(
+        input_csv=inputs["graph_uh_csv"],
+        name_column="sample_id",
+        smiles_column="smiles",
+        output_dir=output_dir / "graph_uh",
+        target_column="uh", target_unit="cm² V⁻¹ s⁻¹", strict=True,
+    )
+
+    summary.update({
         "graph_ue": {
             "build": graph_ue_result,
             "train": maybe_execute_graph_configs(graph_ue_result, execute_graphs),
@@ -152,21 +164,15 @@ def main(output_dir: Path, execute_graphs: bool = False) -> dict:
             "build": graph_uh_result,
             "train": maybe_execute_graph_configs(graph_uh_result, execute_graphs),
         },
-    }
+    })
 
     summary_path = output_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     compact = {
-        "paper54_carrier_type_best_accuracy": max(
-            model_result["test_metrics"]["accuracy"]
-            for feature_block in classification_results["summary"]["tasks"]["carrier_type"]["results"].values()
-            for model_result in feature_block.values()
-        ),
-        "paper54_mobility_class3_best_accuracy": max(
-            model_result["test_metrics"]["accuracy"]
-            for feature_block in classification_results["summary"]["tasks"]["mobility_class3"]["results"].values()
-            for model_result in feature_block.values()
-        ),
+        "training_cv_selection": {
+            name: block["selected_by_cv"]
+            for name,block in classification_results["summary"]["tasks"].items()
+        },
         "ml_test_r2": {name: result["test_metrics"]["R2"] for name, result in ml_results.items()},
         "graph_ue_rows": graph_ue_result["sample_count"],
         "graph_uh_rows": graph_uh_result["sample_count"],
@@ -183,5 +189,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     parser.add_argument("--execute-graphs", action="store_true")
+    parser.add_argument("--ml-only", action="store_true", help="Run the classification and regression suites only.")
     args = parser.parse_args()
-    main(output_dir=args.output_dir, execute_graphs=args.execute_graphs)
+    if args.ml_only and args.execute_graphs:
+        parser.error("--ml-only conflicts with --execute-graphs")
+    main(output_dir=args.output_dir, execute_graphs=args.execute_graphs, ml_only=args.ml_only)

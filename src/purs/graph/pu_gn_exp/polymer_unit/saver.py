@@ -3,7 +3,8 @@ import shutil
 from pathlib import Path
 from typing import Union
 
-import pyaml
+import yaml
+from purs.graph.dataset import file_sha256
 import torch
 
 
@@ -51,8 +52,8 @@ class Saver(object):
     def save_experiment(self, experiment, suffix=None):
         name = "experiment.yaml" if suffix is None else f"experiment.{suffix}.yaml"
         experiment_path = self.checkpoint_folder / name
-        with open(experiment_path, "w") as f:
-            pyaml.dump(experiment, f, safe=True, sort_dicts=False)
+        with open(experiment_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(experiment, f, allow_unicode=True, sort_keys=False)
 
         latest_path = self.base_folder / "experiment.latest.yaml"
         self._replace_link_or_copy(experiment_path, latest_path)
@@ -60,10 +61,12 @@ class Saver(object):
         return experiment_path.as_posix()
 
     def save(self, model, experiment, optimizer, suffix=None, is_best=False):
-        experiment.model.state_dict = self.save_model(model, suffix=suffix, is_best=is_best)
-        experiment.optimizer.state_dict = self.save_optimizer(optimizer, suffix=suffix)
+        model_path = self.save_model(model, suffix=suffix, is_best=is_best)
+        experiment["model"]["state_dict"] = model_path
+        experiment["model"]["sha256"] = file_sha256(model_path)
+        experiment["optimizer"]["state_dict"] = self.save_optimizer(optimizer, suffix=suffix)
         return {
-            "model": experiment.model.state_dict,
-            "optimizer": experiment.optimizer.state_dict,
+            "model": model_path,
+            "optimizer": experiment["optimizer"]["state_dict"],
             "experiment": self.save_experiment(experiment, suffix=suffix),
         }

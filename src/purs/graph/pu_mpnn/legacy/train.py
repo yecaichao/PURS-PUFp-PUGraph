@@ -49,8 +49,9 @@ DV = np.asarray(DV.todense(), dtype=np.float32)
 DE = np.asarray(DE.todense(), dtype=np.float32)
 DP = np.expand_dims(np.asarray(DP, dtype=np.float32), 3)
 
-scaler = StandardScaler()
-DY = scaler.fit_transform(DY).astype(np.float32)
+if DY is None or len(DY) < 2 or not np.isfinite(DY).all():
+    raise ValueError("Legacy training requires at least two finite label rows")
+n_max, dim_node, dim_edge = DV.shape[1], DV.shape[2], DE.shape[3]
 
 dim_atom = len(atom_list)
 dim_y = DY.shape[1]
@@ -66,7 +67,10 @@ def get_data(path,batch_size):
     DV_pre = np.asarray(DV_pre.todense(), dtype=np.float32)
     DE_pre = np.asarray(DE_pre.todense(), dtype=np.float32)
     DP_pre = np.expand_dims(np.asarray(DP_pre, dtype=np.float32), 3)
-    #DY_pre = scaler.fit_transform(DY_pre)
+    if DY_pre is not None:
+        DY_pre = scaler.transform(DY_pre).astype(np.float32)
+    else:
+        raise ValueError("Legacy evaluation requires labeled data")
     [DV_pre, DE_pre, DP_pre, DY_pre, Dsmi_pre] = _permutation([DV_pre, DE_pre, DP_pre, DY_pre, Dsmi_pre])
     minus_num = len(DY_pre)-len(DY_pre)%batch_size
     DV_pre = DV_pre[:minus_num]
@@ -85,6 +89,8 @@ if len(DY) >= default_num1 + default_num2:
 else:
     num2 = max(1, int(round(len(DY) * 0.1)))
     num1 = max(1, len(DY) - num2)
+scaler = StandardScaler().fit(DY[:num1])
+DY = scaler.transform(DY).astype(np.float32)
 DV_trn = DV[:num1]
 DE_trn = DE[:num1]
 DP_trn = DP[:num1]

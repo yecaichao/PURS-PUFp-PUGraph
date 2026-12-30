@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from importlib import import_module
 
+from purs import __version__
+
 
 def _load_attr(module_name: str, attr_name: str):
     try:
@@ -24,6 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="purs",
         description="Unified CLI for PURS, PUFp, and PUGraph workflows.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command")
 
     recognize = subparsers.add_parser("recognize", help="Run polymer-unit recognition.")
@@ -59,8 +62,9 @@ def build_parser() -> argparse.ArgumentParser:
         model_parser.add_argument("--test-size", type=float, default=0.2)
         model_parser.add_argument("--random-state", type=int, default=111)
         model_parser.add_argument("--cv", type=int, default=5)
-        model_parser.add_argument("--n-jobs", type=int, default=-1)
+        model_parser.add_argument("--n-jobs", type=int, default=1)
         model_parser.add_argument("--output-plot", default=None)
+        model_parser.add_argument("--target-label", default=None)
         model_parser.add_argument("--quick", action="store_true")
         model_parser.set_defaults(handler=_handle_ml, model_name=name)
 
@@ -74,10 +78,26 @@ def build_parser() -> argparse.ArgumentParser:
     graph_build.add_argument("--output-dir", required=True)
     graph_build.set_defaults(handler=_handle_graph_build)
 
-    graph_train = graph_subparsers.add_parser("train", help="Train a graph model from config.")
+    graph_train = graph_subparsers.add_parser("train", help="Train GN or prepare PU-MPNN tensors as specified in YAML.")
     graph_train.add_argument("--config", required=True)
     graph_train.set_defaults(handler=_handle_graph_train)
 
+    for sub in (recognize, fingerprint):
+        sub.add_argument("--vocabulary", help="Reuse training vocabulary.json instead of learning columns.")
+        sub.add_argument("--unknown", choices=["error", "report"], default="error",
+                         help="Fail on unseen PU or report counts by sample and leave those entries out.")
+    graph_build.add_argument("--target-column")
+    graph_build.add_argument("--target-unit")
+    graph_build.add_argument("--seed", type=int, default=111)
+    graph_build.add_argument("--split-csv")
+    graph_build.add_argument("--strict", action="store_true")
+    predict = graph_subparsers.add_parser("predict", help="Predict from a trained GN experiment.")
+    predict.add_argument("--experiment", required=True)
+    predict.add_argument("--input-csv", required=True)
+    predict.add_argument("--output-dir", required=True)
+    predict.add_argument("--name-column")
+    predict.add_argument("--smiles-column")
+    predict.set_defaults(handler=_handle_predict)
     return parser
 
 
@@ -99,6 +119,8 @@ def _handle_recognize(args: argparse.Namespace) -> None:
         smiles_column=args.smiles_column,
         output_dir=args.output_dir,
         strict=args.strict,
+        vocabulary=args.vocabulary,
+        unknown=args.unknown,
     )
     print(f"Using name column: {result['name_column']}")
     print(f"Using smiles column: {result['smiles_column']}")
@@ -106,6 +128,9 @@ def _handle_recognize(args: argparse.Namespace) -> None:
     print(f"Processed samples: {result['sample_count']}")
     print(f"Skipped rows: {result['skipped_count']}")
     print(f"Recognized unique units: {result['unit_count']}")
+    print(f"Vocabulary: {result['vocabulary_json']}")
+    print(f"Samples containing unknown units: {result['unseen_samples']}")
+    print(f"Zero fingerprints: {result['zero_fingerprint_count']}")
     print(f"Skipped-record report: {result['skipped_records_csv']}")
     print(f"Output directory: {result['output_dir']}")
 
@@ -129,6 +154,8 @@ def _handle_fingerprint(args: argparse.Namespace) -> None:
         smiles_column=args.smiles_column,
         output_dir=args.output_dir,
         strict=args.strict,
+        vocabulary=args.vocabulary,
+        unknown=args.unknown,
     )
     print(f"Using name column: {result['name_column']}")
     print(f"Using smiles column: {result['smiles_column']}")
@@ -137,6 +164,9 @@ def _handle_fingerprint(args: argparse.Namespace) -> None:
     print(f"Skipped rows: {result['skipped_count']}")
     print(f"Recognized unique units: {result['unit_count']}")
     print(f"Classified units: {result['ring_count']}")
+    print(f"Vocabulary: {result['vocabulary_json']}")
+    print(f"Samples containing unknown units: {result['unseen_samples']}")
+    print(f"Zero fingerprints: {result['zero_fingerprint_count']}")
     print(f"Skipped-record report: {result['skipped_records_csv']}")
     print(f"Run summary: {result['run_summary_json']}")
     print(f"Output directory: {result['output_dir']}")
@@ -160,6 +190,7 @@ def _handle_ml(args: argparse.Namespace) -> None:
         "cv": args.cv,
         "n_jobs": args.n_jobs,
         "output_plot": args.output_plot,
+        "target_label": args.target_label,
         "quick": args.quick,
     }
     if args.model_name == "rf":
@@ -180,6 +211,8 @@ def _handle_ml(args: argparse.Namespace) -> None:
 def _handle_graph_build(args: argparse.Namespace) -> None:
     build_pugraph = _load_attr("purs.graph.builders", "build_pugraph")
     result = build_pugraph(
+        target_column=args.target_column, target_unit=args.target_unit, seed=args.seed,
+        split_csv=args.split_csv, strict=args.strict,
         input_csv=args.input_csv,
         name_column=args.name_column,
         smiles_column=args.smiles_column,
@@ -191,7 +224,7 @@ def _handle_graph_build(args: argparse.Namespace) -> None:
     print(f"Dataset manifest: {result['dataset_manifest_json']}")
     print(f"Build manifest: {result['build_manifest_json']}")
     print(f"PU-gn-exp config template: {result['pu_gn_exp_train_yaml']}")
-    print(f"PU-MPNN config template: {result['pu_mpnn_train_yaml']}")
+    print(f"PU-MPNN preparation config: {result['pu_mpnn_prepare_yaml']}")
     print(f"Output directory: {result['output_dir']}")
 
 
@@ -204,8 +237,16 @@ def _handle_graph_train(args: argparse.Namespace) -> None:
     print(f"Command: {' '.join(map(str, result['command']))}")
     if result.get("notes"):
         print(f"Notes: {result['notes']}")
+    print("Operation:", result["operation"])
     if result.get("executed"):
-        print("Execution completed.")
+        print("Preparation completed; no training." if result["operation"] == "prepare_only" else "Training completed.")
+
+
+def _handle_predict(args):
+    predict = _load_attr("purs.graph.builders", "predict_pugraph")
+    result = predict(args.experiment, args.input_csv, args.output_dir,
+                     name_column=args.name_column, smiles_column=args.smiles_column)
+    print("Predictions:", result["predictions_csv"])
 
 
 if __name__ == "__main__":

@@ -7,32 +7,49 @@ from pathlib import Path
 import pandas as pd
 
 
+# The flags retain the original CSV columns while using chemical symbols rather
+# than substrings. In particular, Se/Si do not imply S, and Br does not imply B.
+ELEMENTS = {
+    "sulfur": "S", "selenium": "Se", "silicon": "Si", "oxygen": "O",
+    "nitrogen": "N", "chlorine": "Cl", "fluorine": "F", "bromine": "Br",
+    "boron": "B", "germanium": "Ge", "phosphorus": "P",
+}
+
+
+def _describe(smiles):
+    from rdkit import Chem
+
+    params = Chem.SmilesParserParams()
+    params.parseName = False
+    mol = Chem.MolFromSmiles(smiles, params)
+    if mol is None or not mol.GetNumAtoms():
+        raise ValueError(f"Invalid unit {smiles!r}")
+    rings = [set(r) for r in mol.GetRingInfo().AtomRings()]
+    shared = max((len(r & other) for i, r in enumerate(rings) for other in rings[:i]), default=0)
+    if not rings:
+        ring_type = "acyclic"
+    elif len(rings) == 1:
+        ring_type = "single"
+    elif shared >= 2:
+        ring_type = "fused_or_bridged"
+    elif shared:
+        ring_type = "spiro"
+    else:
+        ring_type = "separate_rings"
+    elements = {atom.GetSymbol() for atom in mol.GetAtoms()}
+    row = dict(smiles=smiles, ring_type=ring_type)
+    row.update({key: yes_no(symbol in elements) for key, symbol in ELEMENTS.items()})
+    row.update(ring_count=len(rings), charge=Chem.GetFormalCharge(mol))
+    row["polymer_type"] = "-".join([ring_type, *sorted(elements - {"H", "C", "*"})])
+    return row
+
+
 def classify_ring_type(smiles):
-    num_list = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "%"]
-    nums = [ch for ch in smiles if ch in num_list]
-    if len(nums) == 0:
-        return "bratch"
-    if len(nums) == 2:
-        return "single"
-    if len(nums) == 4:
-        return "double"
-    if len(nums) > 4:
-        return "fused"
-    return "unknow"
+    return _describe(smiles)["ring_type"]
 
 
 def contains_sulfur(smiles):
-    if "s" in smiles:
-        s_num = smiles.count("s")
-        if "se" in smiles:
-            return "YES" if s_num > smiles.count("se") else "NO"
-        return "YES"
-    if "S" in smiles:
-        s_num = smiles.count("S")
-        if "Si" in smiles:
-            return "YES" if s_num > smiles.count("i") else "NO"
-        return "YES"
-    return "NO"
+    return _describe(smiles)["sulfur"]
 
 
 def yes_no(flag):
@@ -40,57 +57,38 @@ def yes_no(flag):
 
 
 def type_judge(row):
-    element = []
-    if row["sulfur"] == "YES":
-        element.append("S")
-    if row["nitrogen"] == "YES":
-        element.append("N")
-    if row["fluorine"] == "YES":
-        element.append("F")
-    if row["oxygen"] == "YES":
-        element.append("O")
-    if row["selenium"] == "YES":
-        element.append("se")
-    if row["silicon"] == "YES":
-        element.append("Si")
-    if row["chlorine"] == "YES":
-        element.append("Cl")
-
-    type_name = row["ring_type"]
-    for item in element:
-        type_name = type_name + "-" + item
-    return type_name
+    """Compatibility helper for existing classification tables."""
+    if "smiles" in row:
+        return _describe(row["smiles"])["polymer_type"]
+    elements = sorted(symbol for key, symbol in ELEMENTS.items() if row.get(key) == "YES")
+    return "-".join([row["ring_type"], *elements])
 
 
 def build_ring_dataframe(ring_total_list_path):
-    ring_smiles = pd.read_csv(ring_total_list_path, index_col=0).iloc[:, 0].astype(str)
-    ring_df = pd.DataFrame({"smiles": ring_smiles})
-    ring_df.index.name = "index"
-
-    ring_df["ring_type"] = ring_df["smiles"].apply(classify_ring_type)
-    ring_df["sulfur"] = ring_df["smiles"].apply(contains_sulfur)
-    ring_df["selenium"] = ring_df["smiles"].apply(lambda x: yes_no("se" in x))
-    ring_df["silicon"] = ring_df["smiles"].apply(lambda x: yes_no("Si" in x))
-    ring_df["oxygen"] = ring_df["smiles"].apply(lambda x: yes_no(("o" in x) or ("O" in x)))
-    ring_df["nitrogen"] = ring_df["smiles"].apply(lambda x: yes_no(("n" in x) or ("N" in x)))
-    ring_df["chlorine"] = ring_df["smiles"].apply(lambda x: yes_no("Cl" in x))
-    ring_df["fluorine"] = ring_df["smiles"].apply(lambda x: yes_no("F" in x))
-    if ring_df.empty:
-        ring_df["polymer_type"] = pd.Series(dtype=str)
-    else:
-        ring_df["polymer_type"] = ring_df.apply(type_judge, axis="columns")
-    return ring_df
+    units = pd.read_csv(ring_total_list_path, index_col=0, keep_default_na=False)
+    if units.shape[1] != 1 or units.index.has_duplicates or units.empty:
+        raise ValueError("Expected one unit per unique vocabulary index")
+    smiles = units.iloc[:, 0].astype(str)
+    return pd.DataFrame([_describe(s) for s in smiles], index=units.index).rename_axis("index")
 
 
 def build_type_frame(index_data_path, ring_df):
-    index_frame = pd.read_csv(index_data_path, index_col=0, dtype=str).fillna("none")
+    # Setting the index *after* parsing prevents numeric conversion of IDs like 001.
+    frame = pd.read_csv(index_data_path, dtype=str, keep_default_na=False)
+    frame = frame.set_index(frame.columns[0]).rename_axis("sample_id")
+    if frame.index.has_duplicates or (frame.index == "").any():
+        raise ValueError("Expected one non-empty identifier per sample")
 
     def map_polymer_type(value):
-        if value == "none":
+        if value in ("none", ""):
             return None
+        if value == "unknown":
+            return value
+        if not value.isdecimal() or int(value) not in ring_df.index:
+            raise ValueError(f"Unknown vocabulary index {value!r}")
         return ring_df.loc[int(value), "polymer_type"]
 
-    return index_frame.applymap(map_polymer_type)
+    return frame.apply(lambda column: column.map(map_polymer_type))
 
 
 def classify_units(ring_total_list_path="ring_total_list.csv", index_data_path="index_data.csv", output_dir="."):
@@ -102,9 +100,8 @@ def classify_units(ring_total_list_path="ring_total_list.csv", index_data_path="
         raise FileNotFoundError(f"Missing required input file: {index_data_path}")
 
     ring_df = build_ring_dataframe(ring_total_list_path)
-    ring_df.to_csv(output_dir / "ring_df.csv")
-
     type_frame = build_type_frame(index_data_path, ring_df)
+    ring_df.to_csv(output_dir / "ring_df.csv")
     type_frame.to_csv(output_dir / "type_frame.csv")
     return {
         "output_dir": output_dir,

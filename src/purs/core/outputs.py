@@ -9,4 +9,8 @@ STANDARD_OUTPUT_FILES = [
     "index_data.csv",
     "ring_df.csv",
     "type_frame.csv",
+    "vocabulary.json",
+    "sample_manifest.csv",
+    "skipped_records.csv",
+    "run_summary.json",
 ]

@@ -1,12 +1,13 @@
-from pathlib import Path
-
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import KFold, train_test_split
+
+from .evaluation import evaluate_search, fit_search
+from .tables import aligned_target
 
 
 def load_feature_target(
@@ -15,43 +16,11 @@ def load_feature_target(
     id_column="No.",
     target_column="PCE_max(%)",
 ):
-    feature_path = Path(feature_csv)
-    target_path = Path(target_csv)
-    if not feature_path.exists():
-        raise FileNotFoundError(f"Missing feature csv: {feature_csv}")
-    if not target_path.exists():
-        raise FileNotFoundError(f"Missing target csv: {target_csv}")
-
-    feature_df = pd.read_csv(feature_path, index_col=0)
-    target_df = pd.read_csv(target_path)
-
-    if feature_df.shape[1] == 0:
-        raise ValueError(
-            "The feature table contains 0 columns. This usually means the upstream fingerprint "
-            "step did not produce usable polymer-unit features for the chosen input data."
-        )
-
-    if id_column not in target_df.columns:
-        raise KeyError(f"Missing id column in target csv: {id_column}")
-    if target_column not in target_df.columns:
-        raise KeyError(f"Missing target column in target csv: {target_column}")
-
-    feature_df.index = feature_df.index.map(str)
-    target_df[id_column] = target_df[id_column].map(str)
-
-    merged = feature_df.merge(
-        target_df[[id_column, target_column]],
-        left_index=True,
-        right_on=id_column,
-        how="inner",
-    )
-    if merged.empty:
-        raise ValueError("No shared sample ids were found between the feature table and target table.")
-
-    X = merged[feature_df.columns].to_numpy(dtype=float)
-    y = merged[target_column].to_numpy(dtype=float)
-    ids = merged[id_column].tolist()
-    return X, y, ids, feature_df.columns.tolist()
+    features, targets = aligned_target(feature_csv, target_csv, id_column, target_column)
+    y = pd.to_numeric(targets, errors="raise").to_numpy(dtype=float)
+    if not np.isfinite(y).all():
+        raise ValueError("Regression targets must be finite.")
+    return features.to_numpy(dtype=float), y, features.index.tolist(), features.columns.tolist()
 
 
 def split_dataset(X, y, test_size=0.2, random_state=111):
@@ -59,6 +28,8 @@ def split_dataset(X, y, test_size=0.2, random_state=111):
 
 
 def resolve_cv(cv, train_size):
+    if cv < 2:
+        raise ValueError("Cross-validation requires at least two folds.")
     if train_size < 2:
         raise ValueError(
             "The training split contains fewer than 2 samples, so cross-validation cannot run. "
@@ -68,45 +39,72 @@ def resolve_cv(cv, train_size):
 
 
 def regression_metrics(y_true, y_pred):
-    cc = float("nan")
-    r2 = float("nan")
-    if len(y_true) > 1 and len(y_pred) > 1:
-        cc = np.corrcoef(y_true, y_pred)[0, 1]
-        r2 = r2_score(y_true, y_pred)
+    # Undefined statistics stay JSON null, particularly for one-sample test sets.
+    variable = len(y_true) > 1 and np.ptp(y_true) > 0
+    mse = float(mean_squared_error(y_true, y_pred))
     return {
-        "MSE": mean_squared_error(y_true, y_pred),
-        "RMSE": np.sqrt(mean_squared_error(y_true, y_pred)),
-        "MAE": mean_absolute_error(y_true, y_pred),
-        "R2": r2,
-        "CC": cc,
+        "MSE": mse,
+        "RMSE": float(np.sqrt(mse)),
+        "MAE": float(mean_absolute_error(y_true, y_pred)),
+        "R2": float(r2_score(y_true, y_pred)) if variable else None,
+        "CC": float(np.corrcoef(y_true, y_pred)[0, 1]) if variable and np.ptp(y_pred) > 0 else None,
     }
 
 
 def print_metrics(label, metrics):
-    print(
-        f"{label} -> "
-        f"MSE: {metrics['MSE']:.6f}  "
-        f"RMSE: {metrics['RMSE']:.6f}  "
-        f"MAE: {metrics['MAE']:.6f}  "
-        f"R2: {metrics['R2']:.6f}  "
-        f"CC: {metrics['CC']:.6f}"
+    text = "  ".join(
+        f"{key}: {value:.6f}" if value is not None else f"{key}: undefined"
+        for key, value in metrics.items()
     )
+    print(f"{label} -> {text}")
 
 
-def plot_predictions(y_train, y_pred_train, y_test, y_pred_test, ylabel, output_path=None):
-    plt.figure(figsize=(6, 6))
-    plt.plot(y_train, y_pred_train, "o", label="Train")
-    plt.plot(y_test, y_pred_test, "o", label="Test")
-    x = np.linspace(-2, 22, 1000)
-    y = np.linspace(-2, 22, 1000)
-    plt.plot(x, y, "_", linewidth=2)
-    plt.xlim(-2, 22)
-    plt.ylim(-2, 22)
-    plt.axhline(y=0, lw=1, ls="--", color="r")
-    plt.axvline(x=0, lw=1, ls="--", color="r")
-    plt.legend()
-    plt.xlabel("Experiment PCE%")
-    plt.ylabel(ylabel)
-    if output_path:
-        plt.savefig(output_path, dpi=300, bbox_inches="tight")
-    plt.close()
+def plot_predictions(y_train, y_pred_train, y_test, y_pred_test, ylabel, output_path=None, *, xlabel="Observed"):
+    if not output_path:
+        return
+    values = np.concatenate([y_train, y_pred_train, y_test, y_pred_test])
+    pad = float(np.ptp(values)) * 0.05 or max(1, abs(float(values[0]))) * 0.05
+    limits = (values.min() - pad, values.max() + pad)
+    fig, ax = plt.subplots(figsize=(6, 6))
+    try:
+        ax.plot(y_train, y_pred_train, "o", label="Train", alpha=0.65)
+        ax.plot(y_test, y_pred_test, "o", label="Test", alpha=0.75)
+        ax.plot(limits, limits, "--", color="0.3", linewidth=1, zorder=0)
+        ax.set(xlim=limits, ylim=limits, xlabel=xlabel, ylabel=ylabel, aspect="equal")
+        ax.legend()
+        fig.savefig(output_path, dpi=300, bbox_inches="tight")
+    finally:
+        plt.close(fig)
+
+
+def run_regression(
+    estimator, grid, model_label, feature_csv, target_csv, id_column, target_column,
+    test_size, random_state, cv, n_jobs, output_plot, target_label, *, shuffle_cv=False,
+):
+    X, y, ids, names = load_feature_target(feature_csv, target_csv, id_column, target_column)
+    train_idx, test_idx, _, _ = split_dataset(np.arange(len(y)), y, test_size, random_state)
+    splitter = KFold(
+        n_splits=resolve_cv(cv, len(train_idx)), shuffle=shuffle_cv,
+        random_state=random_state if shuffle_cv else None,
+    )
+    folds = list(splitter.split(train_idx))
+    search = fit_search(
+        estimator, grid, X[train_idx], y[train_idx], names, folds, n_jobs, "neg_mean_absolute_error"
+    )
+    result = evaluate_search(
+        search, X, y, ids, train_idx, test_idx, folds, regression_metrics, random_state
+    )
+    print_metrics("Train", result["train_metrics"])
+    print_metrics("Test", result["test_metrics"])
+    target_label = target_label or {
+        "max_mobility": "Maximum mobility (cm² V⁻¹ s⁻¹)",
+        "ue": "Electron mobility (cm² V⁻¹ s⁻¹)",
+        "uh": "Hole mobility (cm² V⁻¹ s⁻¹)",
+    }.get(target_column, target_column)
+    result["target_column"] = target_column
+    result["target_label"] = target_label
+    plot_predictions(
+        result["train_true"], result["train_predictions"], result["test_true"], result["test_predictions"],
+        f"{model_label} predicted {target_label}", output_plot, xlabel=f"Observed {target_label}",
+    )
+    return result

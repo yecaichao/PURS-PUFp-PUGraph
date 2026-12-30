@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, confusion_matrix, f1_score
-from sklearn.model_selection import GridSearchCV, train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
+
+from .evaluation import evaluate_search, fit_search
+from .tables import aligned_target
 
 
 def load_feature_class_target(
@@ -22,46 +26,16 @@ def load_feature_class_target(
     target_column: str,
     allowed_labels: list[str] | None = None,
 ):
-    feature_path = Path(feature_csv)
-    target_path = Path(target_csv)
-    if not feature_path.exists():
-        raise FileNotFoundError(f"Missing feature csv: {feature_csv}")
-    if not target_path.exists():
-        raise FileNotFoundError(f"Missing target csv: {target_csv}")
-
-    feature_df = pd.read_csv(feature_path, index_col=0)
-    target_df = pd.read_csv(target_path)
-
-    if feature_df.shape[1] == 0:
-        raise ValueError(
-            "The feature table contains 0 columns. This usually means the upstream fingerprint "
-            "step did not produce usable polymer-unit features for the chosen input data."
-        )
-
-    if id_column not in target_df.columns:
-        raise KeyError(f"Missing id column in target csv: {id_column}")
-    if target_column not in target_df.columns:
-        raise KeyError(f"Missing target column in target csv: {target_column}")
-
-    feature_df.index = feature_df.index.map(str)
-    target_df[id_column] = target_df[id_column].map(str)
-    target_df = target_df[target_df[target_column].notna()].copy()
+    features, targets = aligned_target(feature_csv, target_csv, id_column, target_column)
     if allowed_labels is not None:
-        target_df = target_df[target_df[target_column].isin(allowed_labels)].copy()
-
-    merged = feature_df.merge(
-        target_df[[id_column, target_column]],
-        left_index=True,
-        right_on=id_column,
-        how="inner",
+        keep = targets.isin(allowed_labels)
+        features, targets = features.loc[keep], targets.loc[keep]
+    if targets.empty:
+        raise ValueError("No eligible classification labels remain.")
+    return (
+        features.to_numpy(dtype=float), targets.to_numpy(dtype=str),
+        features.index.tolist(), features.columns.tolist(),
     )
-    if merged.empty:
-        raise ValueError("No shared sample ids were found between the feature table and target table.")
-
-    X = merged[feature_df.columns].to_numpy(dtype=float)
-    y = merged[target_column].astype(str).to_numpy()
-    ids = merged[id_column].tolist()
-    return X, y, ids, feature_df.columns.tolist()
 
 
 def split_classification_dataset(X, y, test_size=0.2, random_state=111):
@@ -69,6 +43,8 @@ def split_classification_dataset(X, y, test_size=0.2, random_state=111):
 
 
 def resolve_classification_cv(cv: int, y_train) -> int:
+    if cv < 2:
+        raise ValueError("Cross-validation requires at least two folds.")
     label_counts = pd.Series(y_train).value_counts()
     if len(label_counts) < 2:
         raise ValueError("Classification requires at least two classes in the training split.")
@@ -125,39 +101,29 @@ def _run_classifier(
     print("Matched samples:", len(y))
     print("Class distribution:", pd.Series(y).value_counts().to_dict())
 
-    X_train, X_test, y_train, y_test = split_classification_dataset(
-        X, y, test_size=test_size, random_state=random_state
+    train_idx, test_idx, y_train, _ = split_classification_dataset(
+        np.arange(len(y)), y, test_size=test_size, random_state=random_state
     )
-    print("Train size:", len(X_train))
-    print("Test size:", len(X_test))
     effective_cv = resolve_classification_cv(cv, y_train)
-
-    gs = GridSearchCV(
-        estimator=estimator,
-        param_grid=param_grid,
-        cv=effective_cv,
-        n_jobs=n_jobs,
-        scoring="accuracy",
+    folds = list(StratifiedKFold(n_splits=effective_cv).split(train_idx, y_train))
+    min_fold = min(len(train) for train, _ in folds)
+    for grid in param_grid:
+        if "knn__n_neighbors" in grid:
+            # Tiny fixtures can have fewer training rows than every requested k.
+            grid["knn__n_neighbors"] = [k for k in grid["knn__n_neighbors"] if k <= min_fold] or [1]
+    search = fit_search(
+        estimator, param_grid, X[train_idx], y_train, feature_names, folds, n_jobs, "accuracy"
     )
-    gs = gs.fit(X_train, y_train)
-    print("Best params:", gs.best_params_)
-
-    y_pred_train = gs.predict(X_train)
-    y_pred_test = gs.predict(X_test)
-    labels = allowed_labels or sorted(pd.Series(y).value_counts().index.tolist())
-    train_metrics = classification_metrics(y_train, y_pred_train, labels=labels)
-    test_metrics = classification_metrics(y_test, y_pred_test, labels=labels)
-    print_classification_metrics("Train", train_metrics)
-    print_classification_metrics("Test", test_metrics)
-
-    return {
-        "feature_count": len(feature_names),
-        "sample_count": len(y),
-        "class_distribution": pd.Series(y).value_counts().to_dict(),
-        "best_params": gs.best_params_,
-        "train_metrics": train_metrics,
-        "test_metrics": test_metrics,
-    }
+    labels = allowed_labels or sorted(pd.unique(y).tolist())
+    result = evaluate_search(
+        search, X, y, ids, train_idx, test_idx, folds,
+        partial(classification_metrics, labels=labels), random_state,
+    )
+    print_classification_metrics("Train", result["train_metrics"])
+    print_classification_metrics("Test", result["test_metrics"])
+    result["class_distribution"] = pd.Series(y).value_counts().to_dict()
+    result["target_column"] = target_column
+    return result
 
 
 def run_rf_classifier(

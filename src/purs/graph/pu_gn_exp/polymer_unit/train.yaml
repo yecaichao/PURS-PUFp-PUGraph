@@ -1,33 +1,29 @@
 name: polymer_unit
-
 model:
-  fn: polymer_unit.networks.SolubilityGN
+  fn: purs.graph.pu_gn_exp.polymer_unit.networks.SolubilityGN
   kwargs:
     num_layers: 3
-    hidden_bias: yes
+    hidden_bias: true
     hidden_node: 32
     aggregation: sum
-    dropout: 50
+    dropout: 0.5
 optimizer:
   fn: torch.optim.Adam
   kwargs:
-    lr: .001
+    lr: 0.001
 
 session:
+  seed: 111
+  device: cpu
   epochs: 50
   batch_size: 50
   losses:
     solubility: 1
     l1: 0.0001
   data:
-    path: ~/experiments/{name}/data/delaney-processed.csv
-    train: .7
-    val: .3
+    train: 0.7
+    val: 0.3
   log:
-    folder: ~/experiments/{name}/runs/{tags}_{rand}
-    when:
-      - every batch
+    when: []
   checkpoint:
-    folder: ~/experiments/{name}/runs/{tags}_{rand}
-    when:
-      - last epoch
+    when: [last epoch]

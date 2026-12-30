@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "purs-pufp-pugraph"
-version = "0.1.0"
+version = "0.1.1"
 description = "Unified toolkit for polymer-unit recognition, polymer-unit fingerprints, and polymer-unit graph learning."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -18,7 +18,7 @@ keywords = [
 authors = [
   { name = "PURS-PUFp-PUGraph Team" }
 ]
-license = "MIT"
+license = {file = "LICENSE"}
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Science/Research",
@@ -31,42 +31,32 @@ classifiers = [
 ]
 dependencies = [
   "numpy>=1.24",
-  "pandas>=1.5",
+  "pandas>=1.4.4",
+  "rdkit>=2022.9",
+  "pyyaml>=6.0",
+  "scikit-learn>=1.0.2",
+  "matplotlib>=3.7",
 ]
 
 [project.optional-dependencies]
-core = [
-  "rdkit",
-]
-ml = [
-  "scikit-learn>=1.1",
-  "matplotlib>=3.7",
-]
+core = []
+ml = []
+demo = []
+mpnn = ["tensorflow-cpu==2.15.1", "sparse"]
 graph = [
-  "torch>=2.0",
-  "pyyaml>=6.0",
-  "pyaml",
-  "tensorboardX",
-  "sparse",
-  "torchgraphs",
+  "torch>=2.0", "torchgraphs==0.0.1", "torch-scatter>=2.1",
+  "pyaml", "tensorboardX", "sparse", "munch", "tqdm",
 ]
-viz = [
-  "pillow>=10.0",
-  "cairosvg>=2.7",
-]
+viz = ["pillow>=10.0", "cairosvg>=2.7"]
 all = [
-  "rdkit",
-  "scikit-learn>=1.1",
-  "matplotlib>=3.7",
-  "torch>=2.0",
-  "pyyaml>=6.0",
-  "pyaml",
-  "tensorboardX",
-  "sparse",
-  "torchgraphs",
-  "pillow>=10.0",
-  "cairosvg>=2.7",
+  "tensorflow-cpu==2.15.1",
+  "torch>=2.0", "torchgraphs==0.0.1", "torch-scatter>=2.1",
+  "pyaml", "tensorboardX", "sparse", "munch", "tqdm",
+  "pillow>=10.0", "cairosvg>=2.7",
 ]
+
+[tool.setuptools.package-data]
+"purs.graph.pu_gn_exp.polymer_unit" = ["train.yaml"]
 
 [project.scripts]
 purs = "purs.cli:main"
