@@ -1,4 +1,4 @@
-"""Compatibility entry for old callers. All actual graphs use the current shared units."""
+"""Build graphs from the shared polymer units."""
 from pathlib import Path
 import pandas as pd
 
@@ -24,7 +24,7 @@ def _write_skip_report(source_path, skipped_rows):
 
 
 def build_graph_dist_from_csv(file_name):
-    """Preserve the old per-row diagnostic fallback for explicit legacy calls."""
+    """Diagnose individual rows if the batch graph build fails."""
     df, _ = read_graph_table(file_name, infer_target=False)
     rows = df[["Compound ID","smiles"]].to_dict(orient="records")
 

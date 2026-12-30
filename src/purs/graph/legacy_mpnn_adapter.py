@@ -1,4 +1,4 @@
-"""Shared adapter for legacy PU-MPNN preprocessing utilities."""
+"""Shared adapter for PU-MPNN preprocessing utilities."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def _write_skip_report(source_path, skipped_rows):
 
 
 def get_mpnn_input(csv_name, sdf_name):
-    """Centralized adapter to the legacy PU-MPNN preprocessing entry point."""
+    """Call the PU-MPNN preprocessing entry point."""
 
     try:
         return legacy_get_mpnn_input(csv_name, sdf_name)
@@ -89,5 +89,5 @@ def get_mpnn_input(csv_name, sdf_name):
 
 
 def bond_features2(pos, bid1, bid2, mol, rings):
-    """Expose the legacy edge-feature helper through one stable adapter."""
+    """Expose the PU-MPNN edge-feature helper through the adapter."""
     return legacy_bond_features2(pos, bid1, bid2, mol, rings)

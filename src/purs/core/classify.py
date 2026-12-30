@@ -7,8 +7,8 @@ from pathlib import Path
 import pandas as pd
 
 
-# The flags retain the original CSV columns while using chemical symbols rather
-# than substrings. In particular, Se/Si do not imply S, and Br does not imply B.
+# The CSV flags use element symbols. Se and Si are distinct from S,
+# and Br is distinct from B.
 ELEMENTS = {
     "sulfur": "S", "selenium": "Se", "silicon": "Si", "oxygen": "O",
     "nitrogen": "N", "chlorine": "Cl", "fluorine": "F", "bromine": "Br",

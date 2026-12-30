@@ -1,4 +1,4 @@
-"""CPU regression with the historical PU-MPNN architecture and a masked training loop.
+"""CPU regression with the PU-MPNN architecture and a masked training loop.
 
 Run this module in its own process (TensorFlow 2.15, v1 graph mode). Only use
 trusted local files from run_prepare, including the associated CSVs and manifest.
@@ -89,7 +89,7 @@ def load_prepared(input_pkl):
         raise ValueError("Non-finite features or labels")
     active = np.arange(width)[None, :] < counts[:, None]
     # Model._MP derives the node mask from the MACCS bits, so all-zero real
-    # nodes cannot be silently passed to this version of the architecture.
+    # nodes would be indistinguishable from padding.
     if not np.array_equal(nodes.max(axis=-1) > 0, active):
         raise ValueError("Node mask disagrees with manifest counts or includes a zero MACCS vector")
     adjacent = edges.any(axis=-1)
@@ -108,7 +108,7 @@ def batches(indices, batch_size):
 
 
 def _model_class():
-    # The archived MPNN.py uses an absolute "from util import ...".
+    # MPNN.py uses an absolute "from util import ...".
     # Resolve it locally without adding a directory to the interpreter path.
     from .legacy import util
     old = sys.modules.get("util")

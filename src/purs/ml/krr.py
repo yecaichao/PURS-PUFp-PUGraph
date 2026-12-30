@@ -24,7 +24,7 @@ def make_kernel(X1, X2, kernel, gamma):
 
 
 class _KernelRidge(RegressorMixin, BaseEstimator):
-    """Retain the original direct kernel solve and reuse its fitted coefficients."""
+    """Solve the kernel system directly and reuse its fitted coefficients."""
 
     def __init__(self, kernel="rbf", gamma=1e-4, alpha=1e-4):
         self.kernel = kernel
@@ -46,7 +46,7 @@ def fit_predict_kernel_ridge(X_train, y_train, X_eval, kernel, gamma, alpha):
 
 
 def _kernel_grid(kernels, gammas, alphas):
-    # Preserve the original tie order (kernel, gamma, alpha).
+    # Break ties in (kernel, gamma, alpha) order.
     return [
         {"krr__kernel": [kernel], "krr__gamma": [gamma], "krr__alpha": [alpha]}
         for kernel, gamma, alpha in itertools.product(kernels, gammas, alphas)

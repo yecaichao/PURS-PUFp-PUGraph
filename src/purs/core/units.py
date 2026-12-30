@@ -1,8 +1,8 @@
-"""Original PURS bracket/closure rules with source-atom bookkeeping.
+"""PURS bracket/closure rules with source-atom bookkeeping.
 
-Label candidates on the legacy canonical traversal, then cut the actual parent
-bonds. A virtual carbon used by the historical C-substitution convention is
-recorded separately. Indices always address MolFromSmiles(canonical_smiles).
+Label candidates on the canonical traversal, then cut the actual parent
+bonds. Record virtual carbon substitutions separately from parent atoms.
+Indices always address MolFromSmiles(canonical_smiles).
 """
 from __future__ import annotations
 import ast
@@ -42,7 +42,7 @@ def _tokens(text):
 
 
 def _layout(mol):
-    # Direction slashes never enter the legacy length threshold. Only the
+    # Exclude direction slashes from the length threshold. Only the
     # traversal copy loses E/Z; export and fragment the stereochemical parent.
     traversal = Chem.Mol(mol)
     for bond in traversal.GetBonds():
@@ -57,7 +57,7 @@ def _layout(mol):
 
 
 def _intervals(text, rings):
-    """0.1.0 rigin_type_classify, counting a %nn closure exactly once.
+    """Classify bracket intervals, counting each %nn ring label as one token.
 
     Include the root even on a single path through the parentheses tree.
     No nested subdivision inside a selected ring-free branch.
@@ -87,7 +87,7 @@ def _bond(mol,a,b):
 
 
 def _ends(mol, text, order, cuts, stage):
-    """Legacy bratch_in_string threshold, mapped to intact atom boundaries."""
+    """Map the bratch_in_string threshold to intact atom boundaries."""
     atoms, rings = _tokens(text)
     if len(atoms)!=len(order):
         raise ValueError("candidate_atom_count_mismatch")
@@ -96,7 +96,7 @@ def _ends(mol, text, order, cuts, stage):
     start, end = rings[0][0], rings[-1][1]
     real = [(p,i) for p,i in zip(atoms,order) if i is not None]
     if len(text[:start])>=6 and "[C]" not in text[:start]:
-        # s[:start] used to copy the first ring atom to the chain as well.
+        # The prefix length includes the first ring atom.
         # Keep that atom only in the ring. '[Si]' must never become ']'.
         head = [i for p,i in real if p<start]
         if len(head)>1:
@@ -135,7 +135,7 @@ def _plan(mol):
             caps.add(child)
         cuts[_bond(mol,child,parent)] = (intervals[a,b],caps)
     for a,b in intervals:
-        # Use the old (C) replacement only for branch length and ordering.
+        # Use the (C) replacement only for branch length and ordering.
         # The substituted atom has no index in the source molecule.
         cursor = a + int(a>0)
         pieces, order = [],[]
@@ -163,7 +163,7 @@ def _render(mol, cuts):
         parts.GetAtomWithIdx(i).SetIntProp("_pursSource",i)
     # A virtual C on the stereochemical side of a boundary prevents an
     # explicitly drawn [H]/C= from masquerading as a mapped parent atom.
-    # bratch_amend removed (C) in detached chains. Remove only placeholders,
+    # In detached chains, remove only placeholders,
     # never a real methyl. Double bonds require an unsaturated carbon cap.
     stereo_links = set()
     for bond in mol.GetBonds():
@@ -219,7 +219,7 @@ def decompose(smiles: str) -> UnitGraph:
     text,intervals,cuts = _plan(mol)
     rows = _render(mol,cuts)
     first = len(cuts)
-    # Like 0.1.0, check the ends a second time after canonicalization.
+    # Check the ends a second time after canonicalization.
     for group,key,mapping in rows:
         if any(mol.GetAtomWithIdx(i).IsInRing() for i in group):
             _ends(mol,key.replace("/","").replace("\\",""),mapping,cuts,"canonical")

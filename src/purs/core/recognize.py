@@ -1,4 +1,4 @@
-"""Legacy-bracket PURS recognition, sample trace and PUFp exports."""
+"""Bracket-based PURS recognition, sample trace and PUFp exports."""
 from __future__ import annotations
 
 import argparse

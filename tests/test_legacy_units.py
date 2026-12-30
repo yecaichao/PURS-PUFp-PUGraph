@@ -1,4 +1,4 @@
-"""Regression checks for the released bracket grammar, including failed units."""
+"""Regression checks for the PURS bracket grammar, including failed units."""
 from collections import Counter
 import csv
 from pathlib import Path

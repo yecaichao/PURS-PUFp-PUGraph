@@ -1,6 +1,6 @@
-"""Historical import path for the shared, molecule-local feature builder.
+"""Import path for the shared, molecule-local feature builder.
 
-The original low-level batch-index routines remain in the v0.1.0 source history.
+Expose unit decomposition, graph features and CSV graph construction.
 """
 from purs.core.units import decompose
 from purs.graph.features import featurize, build_graph_dist_from_csv

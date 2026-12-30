@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-"""Historical helper API. Production uses get_bracket_index and pairing here.
+"""SMILES text helpers for PURS bracket matching.
 
+The decomposition uses get_bracket_index and pairing for bracket intervals.
 Use purs.core.units.decompose for complete recognition and atom mapping.
-The remaining low-level text helpers are maintained for old notebooks only.
 """
 
 
@@ -901,7 +901,7 @@ def delete_free_radical_in_index_data(index_data):
 
 
 def bratch_in_string(s):
-    # For old text-only calls, retain complete bracket atoms and never repeat
+    # For text-only calls, retain complete bracket atoms and never repeat
     # the ring atom at the end of a detached chain. Invalid branch cuts need
     # the parent's bond graph; keep these on the parent in this helper.
     from .units import _tokens

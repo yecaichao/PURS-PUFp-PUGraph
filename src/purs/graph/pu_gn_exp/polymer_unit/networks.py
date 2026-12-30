@@ -6,14 +6,14 @@ from torch import nn
 from torch.utils.data._utils import collate as torch_collate_utils
 import torchgraphs as tg
 
-# torchgraphs imports this former PyTorch flag at batch collation time.
+# torchgraphs imports this PyTorch flag at batch collation time.
 # We use single-process loaders, which never request shared storage.
 if not hasattr(torch_collate_utils, "_use_shared_memory"):
     torch_collate_utils._use_shared_memory = False
 
 
 class SolubilityGN(nn.Module):
-    """The historical class name is retained for configuration compatibility."""
+    """PU graph regressor referenced as SolubilityGN in model configurations."""
 
     def __init__(self, num_layers, hidden_bias, hidden_node, dropout, aggregation, output_dim=1):
         super().__init__()
