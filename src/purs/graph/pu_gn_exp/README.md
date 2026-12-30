@@ -13,7 +13,7 @@ The two graph workflows call `purs.core.units.decompose`. Each PU node contains 
 7. Receiver explicit degree.
 8. Receiver aromaticity.
 
-The node MACCS keys use the same capped unit SMILES as the maintained PURS bracket rules. A virtual carbon cap can therefore affect a node key. The endpoints of an edge always come from the uncut parent. For example, the short side chain in `CCOc1ccccc1` stays with its ring. A single unit has zero edges. The model adds no periodic link. The feature schema is `purs-legacy-pu-maccs167-directed8-v1`. Retrain models built with 0.1.0 before using these features.
+Node MACCS keys are computed from the capped unit SMILES produced by PURS. A virtual carbon cap can therefore affect a node key. The endpoints of an edge always come from the uncut parent. For example, the short side chain in `CCOc1ccccc1` stays with its ring. A single unit has zero edges. The model adds no periodic link. The feature schema is `purs-legacy-pu-maccs167-directed8-v1`. Use a checkpoint trained with this feature schema.
 
 ## Running a model
 

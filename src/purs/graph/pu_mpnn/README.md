@@ -25,10 +25,10 @@ Use a separate output directory for each dataset. The pickle contains a five-ele
 
 The optional `--limit` selects an explicit prefix. Invalid IDs, missing values in a selected target and failed graph conversion raise errors. Omitting the target on an unlabeled input produces a two-column work CSV. Only load trusted pickle files.
 
-The historical TensorFlow code in `legacy/` is retained separately. Its two scaler fits now use training labels only. The old standalone preprocessing in `legacy/API.py` and `legacy_mpnn_adapter` remains available solely to reproduce earlier inputs. Use `purs.graph.pu_mpnn.prepare` to share the maintained bracket-based units with GN. Rebuild tensors and retrain models when migrating from 0.1.0.
+Use `purs.graph.pu_mpnn.prepare` to share the same polymer units with PU-GN. The standalone preprocessing tools in `legacy/API.py` and `legacy_mpnn_adapter` use separate input conventions. See the [reference notes](legacy/readme.txt) before using those tools.
 
 ## Explicit CPU training
 
 Use a separate Python process with TensorFlow CPU 2.15.1. Run
 `python -m purs.graph.pu_mpnn.train --input-pkl output/graph/pu_mpnn/genwl3.pkl --output-dir output/mpnn_fit --epochs 2`.
-Keep the trusted local manifest, input and work CSVs at their original paths. The new trainer checks the schema and hashes, uses a training-only label scaler, masks the final incomplete batch and reports final-epoch predictions in original units. Default training uses a small 8-dimensional hidden state and two message-passing steps. Store the trained padding width and batch size with any checkpoint.
+Keep the trusted local manifest, input and work CSVs at their original paths. The trainer checks the schema and hashes, uses a training-only label scaler, masks the final incomplete batch and reports final-epoch predictions in original units. Default training uses a small 8-dimensional hidden state and two message-passing steps. Store the trained padding width and batch size with any checkpoint.

@@ -4,7 +4,7 @@ The public package keeps one standard sample dataset:
 
 - `data/testing/opecm_paper54_tasks.csv`
 
-This table is the unified source for the released example workflow.
+The example workflow reads all inputs from this table.
 
 It is intentionally small and self-contained enough to support:
 

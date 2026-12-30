@@ -1,12 +1,12 @@
 # 程序包架构
 
-## 0.1.1 的基元识别与追溯
+## 基元识别与追溯
 
-当前运行路径由 `purs.core.units.decompose` 实现。原始括号配对保留在 `structure_identity.py`，区间判断和端链判据在 `units.py` 逐项处理。历史文本辅助函数与 `pu_mpnn/legacy/` 仅供查阅旧工作流。
+`purs.core.units.decompose` 负责识别基元。`structure_identity.py` 负责括号配对，`units.py` 负责判断区间和端链。
 
-`sample_manifest.csv` 的 `canonical_smiles` 重新读入后即为原子索引基准。`layout_smiles` 用于复查原来的字符区间。`bracket_intervals` 是从零开始的闭区间。`units` 和 `atom_groups` 逐个对应。`key_to_parent` 与每条 PU SMILES 的解析原子顺序一致，null 表示补位碳。`cuts` 每条记录依次为两个 PU 下标及各自连接的母体原子下标。`cut_rules` 给出边界判据，`cut_bonds` 另外记录母体键方向、键级和立体参照原子。所有下标从零开始。
+`sample_manifest.csv` 的 `canonical_smiles` 重新读入后即为原子索引基准。`layout_smiles` 用于复查识别基元时使用的字符区间。`bracket_intervals` 是从零开始的闭区间。`units` 和 `atom_groups` 逐个对应。`key_to_parent` 与每条 PU SMILES 的解析原子顺序一致，null 表示补位碳。`cuts` 每条记录依次为两个 PU 下标及各自连接的母体原子下标。`cut_rules` 给出边界判据，`cut_bonds` 另外记录母体键方向、键级和立体参照原子。所有下标从零开始。
 
-重新训练时需冻结训练词表，旧版词表和图权重不兼容。
+仅用训练集建立 PU 词表，在验证和预测时复用该词表。使用图模型时，输入特征的定义和顺序须与训练时一致。
 
 ## 总体结构
 
