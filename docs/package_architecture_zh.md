@@ -6,7 +6,7 @@
 
 `sample_manifest.csv` 的 `canonical_smiles` 重新读入后即为原子索引基准。`layout_smiles` 用于复查原来的字符区间。`bracket_intervals` 是从零开始的闭区间。`units` 和 `atom_groups` 逐个对应。`key_to_parent` 与每条 PU SMILES 的解析原子顺序一致，null 表示补位碳。`cuts` 每条记录依次为两个 PU 下标及各自连接的母体原子下标。`cut_rules` 给出边界判据，`cut_bonds` 另外记录母体键方向、键级和立体参照原子。所有下标从零开始。
 
-重新训练时需冻结训练词表，旧版词表和图权重不兼容。迁移说明和核验结果见[更新记录](../CHANGELOG.md)。
+重新训练时需冻结训练词表，旧版词表和图权重不兼容。
 
 ## 总体结构
 

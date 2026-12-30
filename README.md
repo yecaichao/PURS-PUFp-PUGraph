@@ -27,8 +27,6 @@ Open `number.csv` for PU counts and `ring_total_list.csv` for the corresponding 
 
 For prediction, fit the vocabulary on training rows only. Supply the saved file with `--vocabulary output/train/vocabulary.json` when transforming held-out rows. The default rejects unseen units. Use `--unknown report` to record them in the manifest and count only known units.
 
-**Migrating from 0.1.0.** Version 0.1.1 retains the bracket and ring-closure rules and repairs atom assignment, fragment handling and graph construction. Regenerate the vocabulary, fingerprints and graph features, then retrain models. See the [change log and validation summary](CHANGELOG.md) for details.
-
 ## Run the standard example
 
 ```bash
